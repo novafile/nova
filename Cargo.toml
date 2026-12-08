@@ -35,7 +35,7 @@ criterion = "0.8"
 detect-coding-agent = "0.2"
 facet = "=0.46.5"
 facet-reflect = "=0.46.5"
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 lsp-server = "0.10"
 lsp-types = "0.97"
 miette = "7"
