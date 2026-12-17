@@ -748,7 +748,7 @@ fn validate_partial_accepts_a_layer() {
 fn test_identity() -> &'static str {
     use age::secrecy::ExposeSecret as _;
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| age::x25519::Identity::generate().to_string().expose_secret().to_owned())
+    ID.get_or_init(|| x25519_identity().to_string().expose_secret().to_owned())
 }
 
 /// `nvf` in `dir` with [`test_identity`] as `NOVA_IDENTITY`.
@@ -1134,4 +1134,10 @@ fn detached(dir: &Path) -> Command {
         }
     }
     c
+}
+
+/// A new age X25519 identity, the kind `@seal age` lines use (deprecated in age 0.13).
+#[expect(deprecated, reason = "the `age` stanza kind is X25519")]
+fn x25519_identity() -> age::x25519::Identity {
+    age::x25519::Identity::generate()
 }

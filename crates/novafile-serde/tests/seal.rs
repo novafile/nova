@@ -17,7 +17,7 @@ struct App {
 fn sealed_document_deserializes_typed() {
     use age::secrecy::ExposeSecret as _;
     let schema = novafile_schema::parse_schema("@schema demo.test/app@1.0.0\n@root App\nrecord App:\n  name: string\n  pin: u16 @secret\n").unwrap();
-    let id = AgeIdentity::parse(age::x25519::Identity::generate().to_string().expose_secret()).unwrap();
+    let id = AgeIdentity::parse(x25519_identity().to_string().expose_secret()).unwrap();
     let key = DataKey::generate();
     let st = id.recipients()[0].wrap(&key).unwrap();
     let clear = novafile_text::parse("name: demo\npin: 4711\n").unwrap();
@@ -44,4 +44,10 @@ fn sealed_document_deserializes_typed() {
     assert!(!forged.contains("@sealed("));
     let e = novafile_serde::from_str_with_schema_unseal::<App>(&forged, &schema, &[&id as &dyn Identity]).unwrap_err();
     assert!(e.to_string().contains("clear value"), "{e}");
+}
+
+/// A new age X25519 identity, the kind `@seal age` lines use (deprecated in age 0.13).
+#[expect(deprecated, reason = "the `age` stanza kind is X25519")]
+fn x25519_identity() -> age::x25519::Identity {
+    age::x25519::Identity::generate()
 }

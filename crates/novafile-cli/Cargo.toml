@@ -37,7 +37,7 @@ detect-coding-agent.workspace = true
 getrandom = "0.4"
 
 [dev-dependencies]
-age = { version = "0.11", default-features = false }
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 
 [lints]
 workspace = true

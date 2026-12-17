@@ -26,16 +26,16 @@ novafile-schema.workspace = true
 novafile-patch.workspace = true
 base64.workspace = true
 sha2.workspace = true
-chacha20poly1305 = "0.10"
-age = { version = "0.11", default-features = false, optional = true }
+chacha20poly1305 = "0.11"
+age = { version = "0.13", default-features = false, features = ["legacy"], optional = true }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # Random nonces and data keys in browsers and Node.
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-age = { version = "0.11", default-features = false }
+age = { version = "0.13", default-features = false, features = ["legacy"] }

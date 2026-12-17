@@ -39,7 +39,7 @@ mod passphrase_provider;
 pub use passphrase_provider::{ARGON2ID_KIND, PassphraseKey};
 
 use base64::Engine as _;
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use chacha20poly1305::aead::{Aead, Generate as _, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use novafile_schema::{Class, Schema};
 use novafile_text::Path;
@@ -135,7 +135,7 @@ impl DataKey {
     /// A fresh random key.
     #[must_use]
     pub fn generate() -> DataKey {
-        DataKey(XChaCha20Poly1305::generate_key(&mut OsRng).into())
+        DataKey(<[u8; 32]>::generate())
     }
 
     /// The key from its 32 bytes.
@@ -419,7 +419,7 @@ fn aad(schema: &Schema, at: &Path) -> Vec<u8> {
 ///
 /// Returns [`Error::Format`] if encryption fails.
 pub fn seal_value(value: &Value, schema: &Schema, at: &Path, key: &DataKey) -> Result<Value, Error> {
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let nonce = XNonce::generate();
     let plain = novafile_value::canonical_bytes(value);
     let ct = key
         .cipher()
@@ -451,15 +451,14 @@ pub fn unseal_value(payload: &[u8], schema: &Schema, at: &Path, key: &DataKey) -
         [] => return Err(Error::Format("empty sealed value".into())),
     };
 
-    if rest.len() < NONCE_LEN {
+    let Some((nonce, ct)) = rest.split_first_chunk::<NONCE_LEN>() else {
         return Err(Error::Format("sealed payload is too short".into()));
-    }
+    };
 
-    let (nonce, ct) = rest.split_at(NONCE_LEN);
     let plain = key
         .cipher()
         .decrypt(
-            XNonce::from_slice(nonce),
+            &XNonce::from(*nonce),
             Payload {
                 msg: ct,
                 aad: &aad(schema, at),
