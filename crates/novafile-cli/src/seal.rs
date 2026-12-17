@@ -791,10 +791,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The key of `o`, or a new key wrapped for the identity's recipients if `o` is not sealed yet.
+/// The key of `o` with the required recipients it lacks added, as `nvf seal` adds them,
+/// or a new key wrapped for the identity's recipients if `o` is not sealed yet.
 fn key_or_new(o: &Opened, file: &Path, agent: bool) -> R<(DataKey, Vec<Stanza>)> {
     if !o.stanzas.is_empty() {
-        return Ok((data_key(&o.stanzas, file, agent, Use::Write)?, o.stanzas.clone()));
+        let key = data_key(&o.stanzas, file, agent, Use::Write)?;
+        let missing = missing_required(&o.stanzas)?;
+        let mut stanzas = o.stanzas.clone();
+        for r in required()?.0.into_iter().filter(|r| missing.contains(&r.to_string())) {
+            stanzas.push(r.wrap(&key).map_err(|e| e.to_string())?);
+        }
+
+        if stanzas.len() > o.stanzas.len() {
+            eprintln!("{} is now sealed for:", file.display());
+            print_recipients(&stanzas);
+        }
+
+        return Ok((key, stanzas));
     }
 
     if o.value.contains_sealed() {
@@ -823,8 +836,8 @@ pub(crate) fn secret_set(file: &Path, path: &str, typed: bool, agent: bool) -> R
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).map_err(|e| format!("stdin: {e}"))?;
     let input = novafile_seal::without_newline(&input);
     let new = if typed {
-        // The message would show the value.
-        novafile_text::parse_flow(input).map_err(|_| "stdin is not a NOVA flow value")?
+        // As editors set values: text that reads as a string stays whole, `#` and quotes included.
+        novafile_seal::input_value(&o.schema, &at, input)
     } else {
         Value::String(input.to_owned())
     };

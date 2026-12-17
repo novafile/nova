@@ -491,7 +491,8 @@ enum SecretCmd {
         file: PathBuf,
         /// Path of the value, e.g. `services[id=api].db_url`.
         path: String,
-        /// Read stdin as a NOVA flow value (`4711`, `{user: a, password: b}`) instead of a string.
+        /// Type stdin by the schema at PATH (`4711` for a `u16`, `{user: a, password: b}` for a
+        /// record) instead of storing a string. Text that reads as a string stays as given.
         #[arg(long)]
         typed: bool,
     },
