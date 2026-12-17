@@ -1709,6 +1709,10 @@ fn run(cli: Cli) -> R<ExitCode> {
             out(&render_with(&shown, to, strict, s.as_ref())?, output.as_deref())?;
         }
         Cmd::Hash { file, classified } => {
+            if classified.resolve {
+                return Err("the hash is of the stored document; --resolve does not apply".into());
+            }
+
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let l = load(&file)?;
             let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
@@ -2020,6 +2024,10 @@ fn run(cli: Cli) -> R<ExitCode> {
             cmd: SecretCmd::Trust { file },
         } => seal::trust(&file, agent)?,
         Cmd::Diff { a, b, classified } => {
+            if classified.resolve {
+                return Err("nvf diff compares the stored documents; --resolve does not apply".into());
+            }
+
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let (la, lb) = (load(&a)?, load(&b)?);
             let (va, vb) = (

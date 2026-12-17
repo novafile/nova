@@ -1228,6 +1228,33 @@ fn references_resolve_on_request() {
     assert!(!o.status.success() && stderr(&o).contains("agents do not fetch"), "{o:?}");
     let o = nvf(&d, &["convert", "doc.nova", "--to", "json"], "");
     assert!(stderr(&o).contains("--resolve"), "{o:?}");
+
+    // A classified reference is redacted like any classified value.
+    let o = nvf(&d, &["get", "doc.nova", "services[id=api].db_url"], "");
+    assert!(stdout(&o).contains("@redacted") && !stdout(&o).contains("api-db"), "{o:?}");
+
+    // @file on a plain field is refused before anything is read, and so is @file
+    // without the schema that says where secrets stand.
+    std::fs::write(
+        d.join("plain.nova"),
+        doc.replace("replicas: @env(\"API_REPLICAS\")", "replicas: @file(\"api-db\")"),
+    )
+    .unwrap();
+    let mut c = command(&d);
+    with(&mut c);
+    let o = run(c.args(["get", "plain.nova", "services", "--resolve", "--reveal"]), "");
+    assert!(
+        !o.status.success() && stderr(&o).contains("not") && stderr(&o).contains("classified") && !stdout(&o).contains("from-file"),
+        "{o:?}"
+    );
+    std::fs::write(d.join("bare.nova"), "token: @file(\"api-db\")\n").unwrap();
+    let mut c = command(&d);
+    with(&mut c);
+    let o = run(c.args(["get", "bare.nova", "token", "--resolve"]), "");
+    assert!(
+        !o.status.success() && stderr(&o).contains("schema") && !stdout(&o).contains("from-file"),
+        "{o:?}"
+    );
 }
 
 /// `NOVA_PASSPHRASE_FILE` (or `_PATH`) reads the passphrase from a mounted file.

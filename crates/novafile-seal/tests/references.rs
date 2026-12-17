@@ -19,6 +19,8 @@ record App:
   note?: string
   services: list<Service>
   tags?: set<string>
+  names?: map<string, string>
+  either?: string | int
 ";
 
 /// The schema of the tests.
@@ -138,4 +140,42 @@ fn files_stay_inside_the_secrets_directory() {
             .contains("does not read the environment")
     );
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// Placement is checked before anything is fetched: an `@file` on a plain field or an
+/// `@env` in an `@key` field fails without a read.
+#[test]
+fn placement_is_checked_before_fetching() {
+    let s = schema();
+    for text in [
+        "port: 1\nnote: @file(\"api-db\")\nservices: []\n",
+        "port: 1\nservices:\n  - id: @env(\"ID\")\n    password: x\n",
+    ] {
+        let doc = novafile_text::parse(text).unwrap();
+        let mut fetched = false;
+        let e = resolve_references(&doc, Some(&s), &mut |_| {
+            fetched = true;
+            Ok("TOPSECRET".into())
+        })
+        .unwrap_err();
+        assert!(!fetched && matches!(e, Error::Reference(_)), "{text}: {e}");
+    }
+}
+
+/// Fetched text is a value: text that reads as a reference or a sealed value is
+/// refused. In a map of strings and in a union, digits keep the type of their place.
+#[test]
+fn fetched_text_is_only_a_value() {
+    let s = schema();
+    let doc = novafile_text::parse("port: @env(\"PORT\")\nservices: []\n").unwrap();
+    for text in ["@env(\"OTHER\")", "@sealed(\"AQID\")"] {
+        let e = resolve_references(&doc, Some(&s), &mut |_| Ok(text.into())).unwrap_err();
+        assert!(e.to_string().contains("itself a reference"), "{e}");
+    }
+
+    let doc = novafile_text::parse("port: 1\nservices: []\nnames: {a: @env(\"A\")}\neither: @env(\"E\")\n").unwrap();
+    let out = resolve_references(&doc, Some(&s), &mut |_| Ok("12345".into())).unwrap();
+    assert_eq!(at(&out, "names.a"), &Value::String("12345".into()));
+    assert_eq!(at(&out, "either"), &Value::Int(12345));
+    s.resolve(&out).unwrap();
 }
