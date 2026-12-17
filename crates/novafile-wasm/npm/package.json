@@ -1,0 +1,39 @@
+{
+  "name": "@novafile/nova",
+  "description": "NOVA (Notation for Objects, Values & Agents) for JavaScript: format, query, patch, diff, validate and convert documents (WebAssembly)",
+  "license": "EUPL-1.2 OR MPL-2.0",
+  "author": "Markus Mayer",
+  "homepage": "https://novafile.dev/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/novafile/nova.git",
+    "directory": "crates/novafile-wasm"
+  },
+  "keywords": ["nova", "serialization", "configuration", "schema", "wasm"],
+  "type": "module",
+  "main": "./novafile_wasm.js",
+  "types": "./novafile_wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./novafile_wasm.d.ts",
+      "node": "./node.js",
+      "default": "./novafile_wasm.js"
+    },
+    "./novafile_wasm_bg.wasm": "./novafile_wasm_bg.wasm"
+  },
+  "files": [
+    "novafile_wasm.js",
+    "novafile_wasm.d.ts",
+    "novafile_wasm_bg.wasm",
+    "novafile_wasm_bg.wasm.d.ts",
+    "node.js",
+    "LICENSE-EUPL",
+    "LICENSE-MPL"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -147,6 +147,7 @@ Fields take `#[nova(secret)]` / `#[nova(personal)]` to classify them for redacti
 | [`novafile-umbrella-tests`](crates/novafile-umbrella-tests) | Checks that the umbrella crate works on its own, e.g. `#[derive(NovaSchema)]` through `novafile` (unpublished) |
 | [`novafile-cli`](crates/novafile-cli) | The `nvf` command |
 | [`novafile-lsp`](crates/novafile-lsp) | Language server: diagnostics with workspace schemas, outline, hover, completion, formatting |
+| [`novafile-wasm`](crates/novafile-wasm) | WebAssembly bindings, published to npm as [`@novafile/nova`](https://www.npmjs.com/package/@novafile/nova) (browsers, bundlers, Node, Bun): format, JSON conversion, queries, patches, diffs, validation, revisions, binary frames (unpublished on crates.io) |
 
 ## CLI
 

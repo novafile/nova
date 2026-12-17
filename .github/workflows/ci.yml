@@ -30,6 +30,26 @@ jobs:
         env:
           NOVA_CONFORMANCE: ${{ github.workspace }}/spec/conformance
 
+  # The npm package @novafile/nova: built, packed and smoke-tested as release.yml publishes it.
+  wasm:
+    runs-on: ubuntu-latest
+    env:
+      WASM_PACK_VERSION: 0.13.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: cargo install wasm-pack --locked --version "$WASM_PACK_VERSION"
+      - run: crates/novafile-wasm/npm/build.sh
+
   # The workspace rust-version. novafile-facet needs Rust 1.100 (smallvec 2 beta), which is
   # stable today, so the test job covers it.
   msrv:
