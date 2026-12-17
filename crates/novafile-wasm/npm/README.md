@@ -55,6 +55,8 @@ JavaScript objects, so no value loses precision. `profile` is `"human"` (the def
 | `ageUnwrap(src, identity)` | The data key of a sealed document, unwrapped with an age identity file's text |
 | `sealWithKey(src, schema, key, stanzas?, personal?)` | The document with every `@secret` value sealed, and the given `@seal` lines |
 | `unsealWithKey(src, schema, key)` | The document with its sealed values in clear, without `@seal` lines |
+| `references(src)` | The `@env` and `@file` references of a document, as `env:NAME` and `file:PATH` |
+| `resolveReferences(src, schema, fetched)` | The document with each reference replaced by its text in `fetched` (keys as `references` gives them), typed by the schema |
 
 Since 0.8.3, `toJson` and `encode` take an options object instead of booleans, and `profile`
 is optional. A boolean in place of the options throws an `argument` error.
@@ -77,6 +79,23 @@ const clear = unsealWithKey(src, schema, key);         // throws a `sealed` erro
 To seal for a key service, wrap the key yourself and pass `{ kind: "aws-kms", params: [["region", region]], body: wrapped, label: keyArn }` (parameters are optional; their order is bound into the wrapped key)
 in `sealWithKey`'s stanzas.
 
+## References
+
+`@env("NAME")` and `@file("path")` stand for values your code fetches at load time
+(proposal 0013), such as secrets a container platform injects or mounts. The calls do no
+I/O: list the references, fetch them, and pass the texts back. One trailing newline is
+dropped, and the schema types the text (`8080` becomes an int for a `u16`).
+
+```js
+import { readFileSync } from "node:fs";
+import { references, resolveReferences } from "@novafile/nova";
+
+const fetched = Object.fromEntries(references(src).map((r) => [r, r.startsWith("env:")
+  ? process.env[r.slice(4)]
+  : readFileSync(`/var/run/secrets/app/${r.slice(5)}`, "utf8")]));   // file paths are relative, without `..`
+const config = resolveReferences(src, schema, fetched);
+```
+
 ## Errors
 
 Every function reports a problem with its input by throwing a `NovaError`: an `Error` with these
@@ -86,7 +105,7 @@ the `TypeError` of the WebAssembly glue instead.
 | Property | Meaning |
 | --- | --- |
 | `kind` | `syntax`, `schema`, `reference` (the document names another schema), `invalid`, `conflict` (the patch does not apply), `query`, `lossy`, `frame`, `argument` or `sealed` (a wrong data key, or a changed or moved sealed value) |
-| `input` | The argument the error refers to: `src`, `patch`, `schema`, `json`, `query`, `a`, `b`, `bytes`, `profile` or `options` |
+| `input` | The argument the error refers to: `src`, `patch`, `schema`, `json`, `query`, `a`, `b`, `bytes`, `profile`, `options` or `fetched` |
 | `line`, `col` | 1-based position in that argument, when known |
 | `issues` | `{ path, message }` for each problem of an `invalid` or `lossy` error; empty otherwise. `path` uses the syntax `get` takes, such as `services[0].port` |
 

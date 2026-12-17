@@ -115,6 +115,22 @@ NOVA_IDENTITY="$(cat breakglass.key)" nvf unseal app.nova > /dev/null   # test t
 Lint reads the `@seal` labels, which anyone who can write the file can edit: it finds a
 forgotten recipient, and the unseal test proves that the break-glass key really opens it.
 
+### Kubernetes and other platforms
+
+A pod can get its secrets from the platform instead of a key:
+
+```nova
+port: @env("PORT")              # any field: an environment variable
+db_url: @file("db-url")         # a @secret field: a file in the mounted secret
+```
+
+The loader reads only what it is given: `Sources { secrets_dir: Some("/var/run/secrets/app"),
+environment: true, .. }` with `from_str_with_sources` in Rust, or `references` and
+`resolveReferences` in JavaScript. `nvf get app.nova --resolve` does the same with
+`NOVA_SECRETS_DIR`. One trailing newline is dropped and the schema types the text, so
+`8080` becomes an int. To keep sealing in the pod instead, mount the age key and set
+`NOVA_IDENTITY` to its path, or mount a passphrase and set `NOVA_PASSPHRASE_FILE`.
+
 ### Merges and CI
 
 A branch that seals a value under the old key, merged after a rotation, merges cleanly in

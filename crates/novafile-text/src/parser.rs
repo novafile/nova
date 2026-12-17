@@ -4,7 +4,7 @@ use crate::ast::{BinOp, Call, Comp, Decl, Def, DefParam, Directive, Document, En
 use crate::path::{Path, Segment, is_ident_char, is_ident_start};
 use crate::spans::{Span, SpanKind};
 use base64::Engine;
-use novafile_value::{Decimal, Duration, Rational, Timestamp, Value};
+use novafile_value::{Decimal, Duration, Rational, Reference, Timestamp, Value};
 use std::fmt;
 
 /// `1 row`, `3 rows`.
@@ -210,6 +210,11 @@ pub(crate) fn typed_literal(name: &str, arg: &str) -> Result<Value, String> {
                 .decode(arg)
                 .map_err(|e| format!("invalid base64 in @sealed: {e}"))?,
         ),
+        "file" | "env" => {
+            let r = if name == "file" { Reference::File(arg) } else { Reference::Env(arg) };
+            r.check()?;
+            Value::reference(r)
+        }
         "float" => Value::Float(match arg {
             "nan" => f64::NAN,
             "inf" => f64::INFINITY,

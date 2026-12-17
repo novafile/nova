@@ -51,3 +51,43 @@ fn sealed_document_deserializes_typed() {
 fn x25519_identity() -> age::x25519::Identity {
     age::x25519::Identity::generate()
 }
+
+/// The configuration of the references test.
+#[derive(serde::Deserialize, Debug, PartialEq)]
+struct Service {
+    /// From the environment.
+    name: String,
+    /// From a file in the secrets directory, typed.
+    pin: u16,
+}
+
+/// `from_str_with_sources` fetches `@env` and `@file` values; the plain loader says how.
+#[test]
+fn references_load_from_the_sources_given() {
+    let schema = novafile_schema::parse_schema("@schema demo.test/svc@1.0.0\n@root Service\nrecord Service:\n  name: string\n  pin: u16 @secret\n").unwrap();
+    let dir = std::env::temp_dir().join(format!("nova-serde-refs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pin"), "4711\n").unwrap();
+    // Cargo sets CARGO_PKG_NAME for test runs.
+    let text = "@schema demo.test/svc@1.0.0\nname: @env(\"CARGO_PKG_NAME\")\npin: @file(\"pin\")\n";
+
+    let sources = novafile_seal::Sources {
+        secrets_dir: Some(&dir),
+        environment: true,
+        ..novafile_seal::Sources::default()
+    };
+    let svc: Service = novafile_serde::from_str_with_sources(text, &schema, &sources).unwrap();
+    assert_eq!(
+        svc,
+        Service {
+            name: "novafile-serde".into(),
+            pin: 4711
+        }
+    );
+
+    let e = novafile_serde::from_str_with_schema::<Service>(text, &schema).unwrap_err();
+    assert!(e.to_string().contains("from_str_with_sources"), "{e}");
+    let e = novafile_serde::from_str_with_schema_unseal::<Service>(text, &schema, &[]).unwrap_err();
+    assert!(e.to_string().contains("does not read the environment"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -99,6 +99,8 @@ impl Server<'_> {
                     let sealed = path.get(&doc.value).is_ok_and(|v| v.as_sealed().is_some());
                     let range = parsed
                         .as_ref()
+                        // A reference names where the value comes from, not the value: nothing to hide.
+                        .filter(|_| path.get(&doc.value).is_ok_and(|v| v.as_reference().is_none()))
                         .and_then(|d| d.spans.closest(path).filter(|sp| sp.path == *path))
                         .map(|sp| crate::range(src, sp.value_start(&p.text), sp.end));
                     json!({ "path": path.to_string(), "class": class.to_string(), "sealed": sealed, "range": range })

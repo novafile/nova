@@ -104,7 +104,10 @@ fn scalar_text(v: &Value) -> Option<String> {
         Value::Timestamp(t) => format!("@timestamp(\"{t}\")"),
         Value::Duration(d) => format!("@duration(\"{d}\")"),
         Value::Bytes(b) => format!("@bytes(\"{}\")", base64::engine::general_purpose::STANDARD.encode(b)),
-        Value::Variant(..) => format!("@sealed(\"{}\")", base64::engine::general_purpose::STANDARD.encode(v.as_sealed()?)),
+        Value::Variant(..) => match v.as_reference() {
+            Some(r) => r.to_text(),
+            None => format!("@sealed(\"{}\")", base64::engine::general_purpose::STANDARD.encode(v.as_sealed()?)),
+        },
         _ => return None,
     })
 }

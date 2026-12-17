@@ -118,7 +118,108 @@ pub const REDACTED_TAG: &str = "@redacted";
 /// allowed in stored data, and only with a `bytes` payload ([`Value::sealed`]).
 pub const SEALED_TAG: &str = "@sealed";
 
+/// The tag of a file reference (proposal 0013): `@file` with a string payload, a
+/// relative path under the secrets directory the loader is given.
+pub const FILE_TAG: &str = "@file";
+
+/// The tag of an environment reference (proposal 0013): `@env` with a string payload,
+/// the name of an environment variable.
+pub const ENV_TAG: &str = "@env";
+
+/// A value that a loader fetches from outside the document (proposal 0013).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reference<'a> {
+    /// `@file("path")`: the content of a file under the secrets directory.
+    File(&'a str),
+    /// `@env("NAME")`: the value of an environment variable.
+    Env(&'a str),
+}
+
+impl Reference<'_> {
+    /// Checks the argument: an environment name is `[A-Za-z_][A-Za-z0-9_]*`; a path is
+    /// relative, of `[-._A-Za-z0-9]` parts joined by `/`, none of them `.` or `..`.
+    ///
+    /// # Errors
+    ///
+    /// Why the argument is not allowed.
+    pub fn check(self) -> Result<(), String> {
+        match self {
+            Reference::Env(n) => {
+                let mut chars = n.chars();
+                let ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if ok {
+                    Ok(())
+                } else {
+                    Err(format!("@env({n:?}): not an environment variable name"))
+                }
+            }
+            Reference::File(p) => {
+                // Kubernetes secret keys use these characters; `/` reaches into subdirectories.
+                let bad = p.is_empty()
+                    || p.len() > 1024
+                    || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/'))
+                    || p.split('/').any(|s| s.is_empty() || s == "." || s == "..");
+                if bad {
+                    Err(format!(
+                        "@file({p:?}): needs a relative path of letters, digits, `-`, `.`, `_` and `/`, without empty, `.` or `..` parts"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// The reference as written, `@file("…")` or `@env("…")`.
+    #[must_use]
+    pub fn to_text(self) -> String {
+        match self {
+            Reference::File(p) => format!("@file({p:?})"),
+            Reference::Env(n) => format!("@env({n:?})"),
+        }
+    }
+}
+
 impl Value {
+    /// A value fetched from outside the document by `r` (see [`Reference`]).
+    #[must_use]
+    pub fn reference(r: Reference<'_>) -> Value {
+        let (tag, arg) = match r {
+            Reference::File(p) => (FILE_TAG, p),
+            Reference::Env(n) => (ENV_TAG, n),
+        };
+        Value::Variant(tag.to_owned(), Some(Box::new(Value::String(arg.to_owned()))))
+    }
+
+    /// The reference if this is `@file("…")` or `@env("…")`.
+    #[must_use]
+    pub fn as_reference(&self) -> Option<Reference<'_>> {
+        match self {
+            Value::Variant(t, Some(p)) => match (t.as_str(), &**p) {
+                (FILE_TAG, Value::String(s)) => Some(Reference::File(s)),
+                (ENV_TAG, Value::String(s)) => Some(Reference::Env(s)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether this value or any value inside it is a reference.
+    #[must_use]
+    pub fn contains_references(&self) -> bool {
+        if self.as_reference().is_some() {
+            return true;
+        }
+
+        match self {
+            Value::Variant(_, p) => p.as_ref().is_some_and(|p| p.contains_references()),
+            Value::List(l) | Value::Set(l) | Value::Tuple(l) => l.iter().any(Value::contains_references),
+            Value::Map(m) => m.iter().any(|(k, v)| k.contains_references() || v.contains_references()),
+            Value::Record(r) => r.iter().any(|(_, v)| v.contains_references()),
+            _ => false,
+        }
+    }
+
     /// A sealed value holding `ciphertext` (see [`SEALED_TAG`]).
     #[must_use]
     pub fn sealed(ciphertext: Vec<u8>) -> Value {

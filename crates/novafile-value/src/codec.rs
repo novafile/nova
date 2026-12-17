@@ -567,6 +567,11 @@ impl<'a> Decoder<'a> {
             return Ok(t);
         }
 
+        // References (proposal 0013) take a string payload.
+        if (t == crate::FILE_TAG || t == crate::ENV_TAG) && self.buf.get(self.pos) == Some(&tag::STRING) {
+            return Ok(t);
+        }
+
         match crate::variant_tag(t) {
             Ok(_) => Ok(t),
             Err(m) => self.err(m),

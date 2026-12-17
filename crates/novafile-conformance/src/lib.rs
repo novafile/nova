@@ -374,6 +374,40 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
         out.push((d.join("expect.json"), e));
     }
 
+    // @file and @env references (proposal 0013), apart until merged: the literals, their
+    // placement, and resolution against the texts in `fetched.nova` (`env:NAME`, `file:PATH`).
+    texts(&root.join("references/text"), &mut out);
+    let references_schema = root.join("references/schema");
+    if references_schema.is_dir() {
+        let schema = novafile_schema::parse_schema(&read(&references_schema.join("schema.novs"))).unwrap();
+        resolutions(&references_schema, "", &schema, novafile_schema::Schema::resolve, &mut out);
+    }
+
+    for d in dirs(&root.join("references/resolve")) {
+        let schema = novafile_schema::parse_schema(&read(&d.join("schema.novs"))).unwrap();
+        let doc = novafile_text::parse(&read(&d.join("doc.nova"))).unwrap();
+        let fetched = novafile_text::parse(&read(&d.join("fetched.nova"))).unwrap();
+        let fetch = &mut |r: novafile_value::Reference<'_>| {
+            let k = match r {
+                novafile_value::Reference::Env(n) => format!("env:{n}"),
+                novafile_value::Reference::File(p) => format!("file:{p}"),
+            };
+            match fetched.as_record().and_then(|f| f.get(&k)) {
+                Some(Value::String(t)) => Ok(t.clone()),
+                _ => Err("is not in the fetched values".to_owned()),
+            }
+        };
+        let e = match novafile_seal::resolve_references(&doc, Some(&schema), fetch) {
+            Ok(v) => match schema.resolve(&v) {
+                Ok(v) => value_expect(&v),
+                Err(issues) => json!({"error": "invalid", "message": issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")}),
+            },
+            Err(e) => json!({"error": "reference", "message": e.to_string()}),
+        };
+
+        out.push((d.join("expect.json"), e));
+    }
+
     // templates.
     for d in dirs(&root.join("template")) {
         let args = match novafile_text::parse(&read(&d.join("args.nova"))).unwrap() {

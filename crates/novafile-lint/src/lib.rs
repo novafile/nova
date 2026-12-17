@@ -254,7 +254,11 @@ pub fn lint_document_with_schema(src: &str, schema: &novafile_schema::Schema, co
     let secrets: Vec<&Path> = marks.iter().filter(|(_, c)| *c == novafile_schema::Class::Secret).map(|(p, _)| p).collect();
     let inner = |p: &Path| secrets.iter().any(|q| q.0.len() < p.0.len() && p.0.starts_with(&q.0));
     for path in secrets.iter().copied() {
-        if inner(path) || path.get(&value).is_ok_and(|v| v.as_sealed().is_some() || matches!(v, Value::Null)) {
+        if inner(path)
+            || path
+                .get(&value)
+                .is_ok_and(|v| v.as_sealed().is_some() || v.as_reference().is_some() || matches!(v, Value::Null))
+        {
             continue;
         }
 

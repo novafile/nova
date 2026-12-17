@@ -28,11 +28,13 @@
 mod age_provider;
 mod document;
 mod psk_provider;
+mod references;
 
 #[cfg(feature = "age")]
 pub use age_provider::{AGE_KIND, AgeIdentity, AgeRecipient};
 pub use document::{Document, input_value};
 pub use psk_provider::{PSK_KIND, PskKey};
+pub use references::{Sources, resolve_references};
 #[cfg(feature = "passphrase")]
 mod passphrase_provider;
 #[cfg(feature = "passphrase")]
@@ -89,6 +91,9 @@ pub enum Error {
     KeyLost,
     /// The path reaches no place for a value.
     NoPlace(String),
+    /// An `@file` or `@env` reference (proposal 0013) could not be fetched or typed;
+    /// the message names the reference, never its content.
+    Reference(String),
 }
 
 impl fmt::Display for Error {
@@ -121,6 +126,7 @@ impl fmt::Display for Error {
                 "the document holds sealed values but no @seal line, so their key is lost; restore the @seal lines (from version control) instead of sealing under a new key",
             ),
             Error::NoPlace(p) => write!(f, "{p} reaches no place for a value"),
+            Error::Reference(m) => f.write_str(m),
         }
     }
 }
@@ -410,8 +416,16 @@ fn places(v: &Value, schema: &Schema, personal: bool) -> Result<Vec<(Path, Path)
     Ok(marks.iter().filter(|(p, _, _)| !inner(p)).map(|(p, s, _)| (p.clone(), s.clone())).collect())
 }
 
+/// Whether `v` is a clear value that sealing would seal: not sealed, not `null`, and not
+/// an `@file`/`@env` reference (proposal 0013), whose value is never in the document.
+#[must_use]
+pub fn is_clear(v: &Value) -> bool {
+    v.as_sealed().is_none() && v.as_reference().is_none() && !matches!(v, Value::Null)
+}
+
 /// The paths of classified values that `v` holds in clear, among those that
-/// [`seal`] with `personal` would seal. `null` is not sealed, so it does not count.
+/// [`seal`] with `personal` would seal. `null` and references are not sealed, so they
+/// do not count.
 ///
 /// # Errors
 ///
@@ -419,7 +433,7 @@ fn places(v: &Value, schema: &Schema, personal: bool) -> Result<Vec<(Path, Path)
 pub fn clear_places(v: &Value, schema: &Schema, personal: bool) -> Result<Vec<Path>, Error> {
     Ok(places(v, schema, personal)?
         .into_iter()
-        .filter(|(p, _)| p.get(v).is_ok_and(|x| x.as_sealed().is_none() && !matches!(x, Value::Null)))
+        .filter(|(p, _)| p.get(v).is_ok_and(is_clear))
         .map(|(p, _)| p)
         .collect())
 }
@@ -501,7 +515,7 @@ pub fn seal(v: &Value, schema: &Schema, key: &DataKey, personal: bool) -> Result
     for (path, stable) in places(v, schema, personal)? {
         let slot = novafile_patch::get_mut(&mut out, &path).map_err(|e| Error::Format(e.to_string()))?;
         // A sealed `null` would count as present for record rules (proposal 0010) until opened.
-        if slot.as_sealed().is_none() && !matches!(slot, Value::Null) {
+        if is_clear(slot) {
             *slot = seal_value(slot, schema, &stable, key)?;
         }
     }
@@ -529,7 +543,7 @@ pub fn reseal(previous: &Value, clear: &Value, schema: &Schema, key: &DataKey, p
     let mut out = clear.clone();
     for (path, stable) in places(clear, schema, personal)? {
         let slot = novafile_patch::get_mut(&mut out, &path).map_err(|e| Error::Format(e.to_string()))?;
-        if slot.as_sealed().is_some() || matches!(slot, Value::Null) {
+        if !is_clear(slot) {
             continue;
         }
 

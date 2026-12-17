@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import init, {
   ageWrap, decode, diff, encode, format, fromJson, generateKey, get, isNovaError, merge, patch, revision,
-  sealWithKey, stanzas, toJson, unsealWithKey, validate,
+  references, resolveReferences, sealWithKey, stanzas, toJson, unsealWithKey, validate,
 } from "@novafile/nova";
 
 const doc = "# fleet\nservices:\n  - id: api\n    replicas: 5\n";
@@ -96,4 +96,15 @@ test("sealed values open with a key from any key service", async () => {
   const badParam = { kind: "psk", params: [["id", "has space"]], body: new Uint8Array(1) };
   assert.equal(thrown(() => sealWithKey("name: a\n", appSchema, key, [badParam])).kind, "argument");
   assert.equal(merge("a: 1\nb: 2\n", "b: 3\n"), "a: 1\nb: 3\n");
+});
+
+test("references are fetched by the caller and typed by the schema", async () => {
+  await init();
+  const svcSchema = "@schema demo.test/svc@1.0.0\n@root Svc\nrecord Svc:\n  port: u16\n  token: string @secret\n";
+  const src = "@schema demo.test/svc@1.0.0\nport: @env(\"PORT\")\ntoken: @file(\"token\")\n";
+  assert.deepEqual(references(src), ["env:PORT", "file:token"]);
+  const out = resolveReferences(src, svcSchema, { "env:PORT": "8080\n", "file:token": "12345\n" });
+  assert.match(out, /port: 8080/);
+  assert.match(out, /token: "12345"/);
+  assert.equal(thrown(() => resolveReferences(src, svcSchema, { "env:PORT": "8080" })).kind, "argument");
 });

@@ -751,10 +751,28 @@ impl Server<'_> {
         let span = p.spans.at(off)?;
         let v = span.path.get(&p.value).ok()?;
         let schema = self.schema_for(&p, uri);
-        let kind = if v.as_sealed().is_some() { "sealed" } else { v.kind() };
+        let kind = match v.as_reference() {
+            Some(novafile_value::Reference::File(_)) => "file reference",
+            Some(novafile_value::Reference::Env(_)) => "environment reference",
+            None if v.as_sealed().is_some() => "sealed",
+            None => v.kind(),
+        };
         let mut md = format!("**`{}`** · {kind}", span.path);
         if v.as_sealed().is_some() {
             md.push_str("\n\nencrypted in the file (proposal 0012); its type is below");
+        }
+
+        match v.as_reference() {
+            Some(novafile_value::Reference::File(f)) => {
+                let _ = write!(
+                    md,
+                    "\n\nread at load time from `{f}` in the secrets directory the loader is given (proposal 0013)"
+                );
+            }
+            Some(novafile_value::Reference::Env(n)) => {
+                let _ = write!(md, "\n\nread at load time from the environment variable `{n}` (proposal 0013)");
+            }
+            None => {}
         }
 
         match visible(&p, schema.as_ref()) {
