@@ -275,8 +275,10 @@ jobs:
 
   # Trusted publishing: npm checks this workflow's OIDC token and adds provenance itself.
   # The first version was published by hand, because npm sets up trust only for an existing package.
+  # It waits only for its own build: the package does not contain the native binaries, and macOS
+  # runners can stay queued for a long time.
   npm:
-    needs: [release, build-npm]
+    needs: build-npm
     runs-on: ubuntu-latest
     permissions:
       id-token: write
