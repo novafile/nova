@@ -1591,6 +1591,7 @@ dependencies = [
 name = "novafile-wasm"
 version = "0.8.2"
 dependencies = [
+ "js-sys",
  "novafile-binary",
  "novafile-json",
  "novafile-patch",
