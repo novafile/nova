@@ -85,6 +85,11 @@ fn references_load_from_the_sources_given() {
         }
     );
 
+    // A plain field cannot read a file: refused before the read.
+    let plain = "@schema demo.test/svc@1.0.0\nname: @file(\"pin\")\npin: 1\n";
+    let e = novafile_serde::from_str_with_sources::<Service>(plain, &schema, &sources).unwrap_err();
+    assert!(e.to_string().contains("not classified") && !e.to_string().contains("4711"), "{e}");
+
     let e = novafile_serde::from_str_with_schema::<Service>(text, &schema).unwrap_err();
     assert!(e.to_string().contains("from_str_with_sources"), "{e}");
     let e = novafile_serde::from_str_with_schema_unseal::<Service>(text, &schema, &[]).unwrap_err();

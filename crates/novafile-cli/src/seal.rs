@@ -501,6 +501,22 @@ pub(crate) fn fetched(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: b
             None => None,
         },
     };
+    // Without the schema nothing shows whether an @file stands in a classified place.
+    if schema.is_none() {
+        let mut reads_files = false;
+        let _ = novafile_seal::resolve_references(&l.value, None, &mut |r| {
+            reads_files |= matches!(r, novafile_value::Reference::File(_));
+            Ok(String::new())
+        });
+        if reads_files {
+            return Err(format!(
+                "{}: @file references are fetched only with the document's schema, which says where secrets may stand",
+                file.display()
+            )
+            .into());
+        }
+    }
+
     let value = novafile_seal::resolve_references(&l.value, schema, &mut |r| sources.fetch(r)).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(Loaded {
         directives: l.directives.clone(),

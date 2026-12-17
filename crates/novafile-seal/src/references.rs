@@ -115,10 +115,18 @@ fn read_under(root: &std::path::Path, rel: &str) -> Result<String, String> {
 /// cannot be fetched, or text that is not a value of its type.
 pub fn resolve_references(v: &Value, schema: Option<&Schema>, fetch: &mut dyn FnMut(Reference<'_>) -> Result<String, String>) -> Result<Value, Error> {
     let mut out = v.clone();
-    if out.contains_references() {
-        walk(&mut out, &mut Vec::new(), schema, fetch)?;
+    if !out.contains_references() {
+        return Ok(out);
     }
 
+    // Where the references stand is checked before anything is fetched: afterwards a
+    // fetched value no longer shows that it came from a file.
+    if let Some(s) = schema {
+        s.check_references(v)
+            .map_err(|issues| Error::Reference(issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))?;
+    }
+
+    walk(&mut out, &mut Vec::new(), schema, fetch)?;
     Ok(out)
 }
 
@@ -142,10 +150,16 @@ fn walk(v: &mut Value, at: &mut Vec<Segment>, schema: Option<&Schema>, fetch: &m
             }
         }
 
-        *v = match schema {
+        let got = match schema {
             Some(s) => input_value(s, &path, &text).map_err(|_| fail("is not a value of the type there".into()))?,
             None => Value::String(text),
         };
+        // Fetched text is a value, never another reference or a sealed value.
+        if got.contains_references() || got.contains_sealed() {
+            return Err(fail("fetched text that is itself a reference or a sealed value".into()));
+        }
+
+        *v = got;
         return Ok(());
     }
 
