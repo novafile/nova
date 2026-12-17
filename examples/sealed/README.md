@@ -83,7 +83,8 @@ nvf seal app.nova --rotate --recipient age1… --recipient age1…   # new data 
 nvf seal app.nova --rotate --keep-recipients                     # new data key for the header's recipients
 nvf secret trust app.nova      # after a teammate rotated: accept the new data key
 NOVA_PASSPHRASE="$(cat /run/secrets/nova)" nvf seal app.nova --passphrase   # also unwrappable with a passphrase
-nvf lint app.nova              # classified-in-clear: a @secret stored in clear
+nvf lint app.nova              # classified-in-clear: a @secret stored in clear;
+                               # sealed-missing-recipient: a required recipient is missing
 ```
 
 ### Joining a team
@@ -95,6 +96,24 @@ nvf lint app.nova              # classified-in-clear: a @secret stored in clear
 To remove someone, rotate for everyone else by name (`--rotate --recipient …`), then rotate
 the secrets themselves: they saw the values. Keep at least two recipients, for example a
 teammate or an offline backup key: losing the only key loses the values.
+
+### Break-glass and required recipients
+
+Keys every sealed document must have, such as an offline break-glass key, go into the
+recipients file: `~/.config/nova/recipients`, or the file `NOVA_RECIPIENTS` names. It
+holds public keys only, one per line (`#` starts a comment); a secret key in it is
+refused. `nvf` never looks for it in the project, so whether to commit one is your choice.
+
+```sh
+nvf keygen -o breakglass.key   # on an offline machine; keep the file in a safe
+echo "age1pq1…  # break-glass" >> ~/.config/nova/recipients
+nvf seal app.nova              # adds the missing recipients; new keys and rotations include them
+nvf lint app.nova              # warns on sealed files without them (CI: set NOVA_RECIPIENTS)
+NOVA_IDENTITY="$(cat breakglass.key)" nvf unseal app.nova > /dev/null   # test the break-glass key now and then
+```
+
+Lint reads the `@seal` labels, which anyone who can write the file can edit: it finds a
+forgotten recipient, and the unseal test proves that the break-glass key really opens it.
 
 ### Merges and CI
 

@@ -1143,3 +1143,48 @@ fn detached(dir: &Path) -> Command {
 fn x25519_identity() -> age::x25519::Identity {
     age::x25519::Identity::generate()
 }
+
+/// The recipients file (outside the project) names keys every sealed document must
+/// have, such as a break-glass key: lint finds documents without it, sealing adds it,
+/// rotations keep it, and its holder can open the document.
+#[test]
+fn required_recipients_are_added_and_linted() {
+    let d = classified("seal-required");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+
+    // A break-glass key, kept offline; only its public key goes into the recipients file.
+    let glass = nvf(&d, &["keygen", "-o", "-"], "");
+    let glass_key = stdout(&glass);
+    let public = glass_key.lines().find_map(|l| l.strip_prefix("# public key: ")).unwrap().to_owned();
+    std::fs::create_dir_all(d.join(".config/nova")).unwrap();
+    std::fs::write(d.join(".config/nova/recipients"), format!("# break-glass, in the safe\n{public}  # offline\n")).unwrap();
+
+    let lint = nvf(&d, &["lint", "doc.nova"], "");
+    assert!(!lint.status.success() && stderr(&lint).contains("sealed-missing-recipient"), "{lint:?}");
+    assert!(
+        !run(command(&d).env("NOVA_IDENTITY", &glass_key).args(["unseal", "doc.nova"]), "")
+            .status
+            .success()
+    );
+
+    // Sealing again adds it; a rotation for another recipient keeps it.
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let lint = nvf(&d, &["lint", "doc.nova"], "");
+    assert!(lint.status.success() && !stderr(&lint).contains("sealed-missing-recipient"), "{lint:?}");
+    let mine = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    let own = mine.lines().find(|l| l.starts_with("@seal age ") && !l.contains("age1pq1")).unwrap();
+    let own = own.split_whitespace().last().unwrap().to_owned();
+    assert!(nvf_with_key(&d, &["seal", "doc.nova", "--rotate", "--recipient", &own], "").status.success());
+    assert!(std::fs::read_to_string(d.join("doc.nova")).unwrap().contains(&public));
+    let o = run(command(&d).env("NOVA_IDENTITY", &glass_key).args(["unseal", "doc.nova"]), "");
+    assert!(o.status.success(), "{o:?}");
+
+    // A secret key pasted into the file is refused, and never repeated.
+    std::fs::write(d.join(".config/nova/recipients"), &glass_key).unwrap();
+    let o = nvf_with_key(&d, &["seal", "doc.nova", "--rotate", "--recipient", &own], "");
+    let secret = glass_key.lines().find(|l| l.starts_with("AGE-SECRET-KEY-")).unwrap();
+    assert!(
+        !o.status.success() && stderr(&o).contains("public keys") && !stderr(&o).contains(secret),
+        "{o:?}"
+    );
+}
