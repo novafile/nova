@@ -150,6 +150,9 @@ fn placement_is_checked_before_fetching() {
     for text in [
         "port: 1\nnote: @file(\"api-db\")\nservices: []\n",
         "port: 1\nservices:\n  - id: @env(\"ID\")\n    password: x\n",
+        // An invalid document reads nothing, not even for a well-placed reference.
+        "port: nope\nservices:\n  - id: a\n    password: @file(\"pw\")\n",
+        "port: 1\nservices: []\nextra: @file(\"api-db\")\n",
     ] {
         let doc = novafile_text::parse(text).unwrap();
         let mut fetched = false;
@@ -178,4 +181,18 @@ fn fetched_text_is_only_a_value() {
     assert_eq!(at(&out, "names.a"), &Value::String("12345".into()));
     assert_eq!(at(&out, "either"), &Value::Int(12345));
     s.resolve(&out).unwrap();
+}
+
+/// Text that reads as a string stays as fetched: a `#` or quotes in a secret are not
+/// NOVA syntax there.
+#[test]
+fn fetched_text_keeps_comment_marks_and_quotes() {
+    let s = schema();
+    let doc = novafile_text::parse("port: 1\nservices: []\neither: @env(\"E\")\n").unwrap();
+    for text in ["abc #def", "\"quoted\""] {
+        let out = resolve_references(&doc, Some(&s), &mut |_| Ok(text.into())).unwrap();
+        assert_eq!(at(&out, "either"), &Value::String(text.into()));
+    }
+
+    assert_eq!(novafile_seal::references(&doc), [novafile_value::Reference::Env("E")],);
 }

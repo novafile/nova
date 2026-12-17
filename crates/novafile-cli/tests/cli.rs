@@ -756,6 +756,40 @@ fn nvf_with_key(dir: &Path, args: &[&str], stdin: &str) -> Output {
     run(command(dir).env("NOVA_IDENTITY", test_identity()).args(args), stdin)
 }
 
+/// Runs that pin data keys at the same time keep every pin: the pins file is locked
+/// for its read-modify-write.
+#[test]
+fn concurrent_pins_are_kept() {
+    let d = classified("pins");
+    std::fs::write(d.join("doc.nova"), DOC).unwrap();
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let names: Vec<String> = (0..12).map(|n| format!("doc{n}.nova")).collect();
+    for n in &names {
+        std::fs::copy(d.join("doc.nova"), d.join(n)).unwrap();
+    }
+
+    let runs: Vec<std::process::Child> = names
+        .iter()
+        .map(|n| {
+            command(&d)
+                .env("NOVA_IDENTITY", test_identity())
+                .args(["unseal", n])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut r in runs {
+        assert!(r.wait().unwrap().success());
+    }
+
+    let pins = std::fs::read_to_string(d.join(".config/nova/known-keys")).unwrap();
+    for n in &names {
+        assert!(pins.lines().any(|l| l.ends_with(&format!("/{n}"))), "{n} not pinned:\n{pins}");
+    }
+}
+
 /// Sealing leaves no secret in the file, keeps comments and clear values, and the
 /// key's holder gets the typed values back; without the key they stay hidden.
 #[test]
@@ -1247,6 +1281,13 @@ fn references_resolve_on_request() {
         !o.status.success() && stderr(&o).contains("not") && stderr(&o).contains("classified") && !stdout(&o).contains("from-file"),
         "{o:?}"
     );
+    // An invalid document is refused before anything is read: its values could not be
+    // classified, so the fetched secrets would print in clear.
+    std::fs::write(d.join("invalid.nova"), doc.replace("replicas: @env(\"API_REPLICAS\")", "replicas: lots")).unwrap();
+    let mut c = command(&d);
+    with(&mut c);
+    let o = run(c.args(["get", "invalid.nova", ".", "--resolve"]), "");
+    assert!(!o.status.success() && !stdout(&o).contains("from-file"), "{o:?}");
     std::fs::write(d.join("bare.nova"), "token: @file(\"api-db\")\n").unwrap();
     let mut c = command(&d);
     with(&mut c);

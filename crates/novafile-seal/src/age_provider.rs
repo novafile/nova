@@ -159,3 +159,34 @@ impl Identity for AgeIdentity {
         }
     }
 }
+
+/// The recipients of a recipients file (proposal 0012): age public keys, one per line,
+/// `#` starting a comment, each kept once.
+///
+/// # Errors
+///
+/// `line N: why` for a line that is not an age recipient, or that holds a secret key:
+/// the file is for public keys only. The message never repeats the line.
+pub fn parse_recipients(text: &str) -> Result<Vec<AgeRecipient>, String> {
+    let mut out: Vec<AgeRecipient> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.contains("AGE-SECRET-KEY-") {
+            return Err(format!(
+                "line {}: a secret key; the recipients file lists public keys (age1…) only. Remove it, and treat that key as exposed",
+                n + 1
+            ));
+        }
+
+        let key = line.split('#').next().unwrap_or_default().trim();
+        if key.is_empty() {
+            continue;
+        }
+
+        let r: AgeRecipient = key.parse().map_err(|_| format!("line {}: not an age recipient (age1…)", n + 1))?;
+        if !out.iter().any(|o| o.to_string() == r.to_string()) {
+            out.push(r);
+        }
+    }
+
+    Ok(out)
+}

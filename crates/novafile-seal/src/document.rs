@@ -144,13 +144,10 @@ impl Document {
 
 /// The value that the text `raw` stands for at `path`: the text itself where the schema
 /// expects a string (or bytes, a timestamp, a duration, which resolve from strings),
-/// else `raw` read as a NOVA flow value, so `4711` is an int for a `u16`.
-///
-/// # Errors
-///
-/// Returns [`Error::Format`] if `raw` is not a flow value where one is needed. The
-/// message does not repeat `raw`, which is a secret.
-pub fn input_value(schema: &Schema, path: &Path, raw: &str) -> Result<Value, Error> {
+/// else `raw` read as a NOVA flow value, so `4711` is an int for a `u16`. Text that
+/// reads as a string, or not at all, stays as typed; resolution checks its type.
+#[must_use]
+pub fn input_value(schema: &Schema, path: &Path, raw: &str) -> Value {
     let stringy = schema.type_at(path).is_some_and(|(t, _)| {
         matches!(
             schema.deref(&t).0.kind,
@@ -158,8 +155,13 @@ pub fn input_value(schema: &Schema, path: &Path, raw: &str) -> Result<Value, Err
         )
     });
     if stringy {
-        return Ok(Value::String(raw.to_owned()));
+        return Value::String(raw.to_owned());
     }
 
-    novafile_text::parse_flow(raw).map_err(|_| Error::Format(format!("the value for {path} is not a NOVA value of its type")))
+    // Text that reads as a string (or not at all) stays as typed: parsing would drop a
+    // `#…` "comment" or quotes from a secret. Resolution checks the type afterwards.
+    match novafile_text::parse_flow(raw) {
+        Ok(v) if !matches!(v, Value::String(_)) => v,
+        _ => Value::String(raw.to_owned()),
+    }
 }
