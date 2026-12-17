@@ -2269,6 +2269,10 @@ fn lint(files: &[PathBuf], case: Option<String>, allow: Vec<String>, fix: bool, 
         };
 
         let mut findings = run(&src)?;
+        if !is_schema && config.allow.iter().all(|a| a != "sealed-missing-recipient") {
+            findings.extend(seal::missing_recipient_findings(&src)?);
+        }
+
         if fix && findings.iter().any(|f| f.fix.is_some()) {
             let fixed = novafile_lint::apply_fixes(&src, &findings);
             let n = findings.iter().filter(|f| f.fix.is_some()).count();

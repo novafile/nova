@@ -352,22 +352,129 @@ fn recipients(given: &[String], passphrase: bool, agent: bool) -> R<Vec<Box<dyn 
         out.push(Box::new(pass));
     }
 
+    let (required, _) = required()?;
+    let mut ages: Vec<AgeRecipient> = Vec::new();
     if !given.is_empty() {
         for r in given {
-            out.push(Box::new(r.parse::<AgeRecipient>().map_err(|e| e.to_string())?));
+            ages.push(r.parse::<AgeRecipient>().map_err(|e| e.to_string())?);
         }
     } else if let Some(id) = identity(agent)? {
-        out.extend(id.recipients().into_iter().map(|r| Box::new(r) as Box<dyn Recipient>));
-    } else if out.is_empty() && agent {
+        ages.extend(id.recipients());
+    } else if out.is_empty() && required.is_empty() && agent {
         return Err(AGENT_REFUSAL.into());
-    } else if out.is_empty() {
+    } else if out.is_empty() && required.is_empty() {
         return Err(format!(
             "no recipient: pass --recipient age1…, or set {IDENTITY_ENV} (or ~/.config/nova/identities) to seal for your own key (`nvf keygen` makes one), or --passphrase with {PASSPHRASE_ENV}"
         )
         .into());
     }
 
+    // Every new key is wrapped for the required recipients too, such as a break-glass key.
+    for r in required {
+        if !ages.iter().any(|a| a.to_string() == r.to_string()) {
+            ages.push(r);
+        }
+    }
+
+    out.extend(ages.into_iter().map(|r| Box::new(r) as Box<dyn Recipient>));
     Ok(out)
+}
+
+/// The environment variable naming the recipients file.
+const RECIPIENTS_ENV: &str = "NOVA_RECIPIENTS";
+
+/// The recipients file: `NOVA_RECIPIENTS`, else `nova/recipients` in the user's
+/// configuration directory. Never a file in the project: the team decides whether to
+/// commit one and point `NOVA_RECIPIENTS` at it (in CI, for example).
+fn recipients_file() -> Option<(PathBuf, bool)> {
+    match std::env::var_os(RECIPIENTS_ENV).filter(|v| !v.is_empty()) {
+        Some(p) => Some((PathBuf::from(p), true)),
+        None => novafile_schema::catalog::config_dir().map(|d| (d.join("nova").join("recipients"), false)),
+    }
+}
+
+/// The recipients every sealed document must have, such as a break-glass key: the age
+/// public keys of the recipients file, one per line, `#` starting a comment.
+///
+/// # Errors
+///
+/// A file `NOVA_RECIPIENTS` names that cannot be read, a line that is not an age
+/// recipient, or a secret key: the file is for public keys only.
+pub(crate) fn required() -> R<(Vec<AgeRecipient>, Option<PathBuf>)> {
+    let Some((path, named)) = recipients_file() else {
+        return Ok((Vec::new(), None));
+    };
+
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => return Ok((Vec::new(), None)),
+        Err(e) => return Err(format!("{}: cannot read the recipients file ({})", path.display(), e.kind()).into()),
+    };
+
+    let mut out: Vec<AgeRecipient> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        // Never repeat a line: it could be a secret key pasted by mistake.
+        if line.contains("AGE-SECRET-KEY-") {
+            return Err(format!(
+                "{}:{}: a secret key; the recipients file lists public keys (age1…) only. Remove it, and treat that key as exposed",
+                path.display(),
+                n + 1
+            )
+            .into());
+        }
+
+        let key = line.split('#').next().unwrap_or_default().trim();
+        if key.is_empty() {
+            continue;
+        }
+
+        let r: AgeRecipient = key.parse().map_err(|_| format!("{}:{}: not an age recipient (age1…)", path.display(), n + 1))?;
+        if !out.iter().any(|o| o.to_string() == r.to_string()) {
+            out.push(r);
+        }
+    }
+
+    Ok((out, Some(path)))
+}
+
+/// The required recipients that `stanzas` lacks, by their labels. Labels are not
+/// authenticated, so this finds forgotten recipients, not removed access.
+pub(crate) fn missing_required(stanzas: &[Stanza]) -> R<Vec<String>> {
+    let (required, _) = required()?;
+    let labels: Vec<&str> = stanzas.iter().filter(|s| s.kind == novafile_seal::AGE_KIND).map(|s| s.label.as_str()).collect();
+    Ok(required.iter().map(ToString::to_string).filter(|r| !labels.contains(&r.as_str())).collect())
+}
+
+/// Lint findings for a sealed document `src` that lacks recipients of the recipients file.
+pub(crate) fn missing_recipient_findings(src: &str) -> R<Vec<novafile_lint::Finding>> {
+    let Ok(doc) = novafile_text::parse_document(src) else {
+        return Ok(Vec::new());
+    };
+    let Ok(stanzas) = novafile_seal::stanzas(&doc.directives) else {
+        return Ok(Vec::new());
+    };
+    if stanzas.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // The first @seal line carries the findings.
+    let start = src.find("@seal ").unwrap_or(0);
+    let end = src[start..].find('\n').map_or(src.len(), |e| start + e);
+    let path = required()?.1.map(|p| p.display().to_string()).unwrap_or_default();
+    Ok(missing_required(&stanzas)?
+        .iter()
+        .map(|r| novafile_lint::Finding {
+            rule: "sealed-missing-recipient",
+            level: novafile_lint::Level::Warning,
+            message: format!(
+                "no @seal line for {}, which {path} requires; run `nvf seal FILE` with a key to add it",
+                novafile_seal::short(r)
+            ),
+            start,
+            end,
+            fix: None,
+        })
+        .collect())
 }
 
 /// `key` wrapped for `rs`.
@@ -475,7 +582,9 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
         let mut stanzas = o.stanzas.clone();
         let new_pass = passphrase && !stanzas.iter().any(|s| s.kind == novafile_seal::ARGON2ID_KIND);
         let labels: Vec<&str> = stanzas.iter().map(|s| s.label.as_str()).collect();
-        let mut fresh: Vec<String> = given.iter().filter(|r| !labels.contains(&r.as_str())).cloned().collect();
+        // Given recipients, and required ones the document lacks.
+        let wanted: Vec<String> = given.iter().cloned().chain(missing_required(&o.stanzas)?).collect();
+        let mut fresh: Vec<String> = wanted.into_iter().filter(|r| !labels.contains(&r.as_str())).collect();
         fresh.dedup();
         if !fresh.is_empty() {
             stanzas.extend(wrap(&key, &recipients(&fresh, new_pass, agent)?)?);
@@ -586,7 +695,13 @@ pub(crate) fn keygen(output: Option<&Path>, agent: bool) -> R<()> {
     }
 
     eprintln!("public key (pass it to `nvf seal --recipient`):");
-    println!("{recipient}");
+    // With -o -, stdout is the identity file, so the key goes beside it.
+    if output == Some(Path::new("-")) {
+        eprintln!("{recipient}");
+    } else {
+        println!("{recipient}");
+    }
+
     Ok(())
 }
 
