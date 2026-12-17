@@ -103,6 +103,42 @@ fn read_under(root: &std::path::Path, rel: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// `text` without one trailing line feed (and a carriage return before it): files,
+/// secret stores and editors usually add one.
+#[must_use]
+pub fn without_newline(text: &str) -> &str {
+    text.strip_suffix('\n').map_or(text, |t| t.strip_suffix('\r').unwrap_or(t))
+}
+
+/// The references in `v`, in document order, each once.
+#[must_use]
+pub fn references(v: &Value) -> Vec<Reference<'_>> {
+    fn visit<'a>(v: &'a Value, out: &mut Vec<Reference<'a>>) {
+        if let Some(r) = v.as_reference() {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+
+            return;
+        }
+
+        match v {
+            Value::Record(r) => r.iter().for_each(|(_, x)| visit(x, out)),
+            Value::List(xs) | Value::Tuple(xs) | Value::Set(xs) => xs.iter().for_each(|x| visit(x, out)),
+            Value::Map(entries) => entries.iter().for_each(|(k, x)| {
+                visit(k, out);
+                visit(x, out);
+            }),
+            Value::Variant(_, Some(p)) => visit(p, out),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    visit(v, &mut out);
+    out
+}
+
 /// `v` with every `@file` and `@env` reference replaced by what `fetch` returns for it.
 /// One trailing newline is dropped, as files and secret stores usually add one. With a
 /// schema, the text becomes a value of the type at its place ([`input_value`]): `8080`
@@ -119,10 +155,11 @@ pub fn resolve_references(v: &Value, schema: Option<&Schema>, fetch: &mut dyn Fn
         return Ok(out);
     }
 
-    // Where the references stand is checked before anything is fetched: afterwards a
-    // fetched value no longer shows that it came from a file.
+    // The stored document must conform before anything is fetched: afterwards a fetched
+    // value no longer shows that it came from a file, and a document that fails later
+    // would have read secrets for nothing (or shown them unclassified).
     if let Some(s) = schema {
-        s.check_references(v)
+        s.validate(v)
             .map_err(|issues| Error::Reference(issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))?;
     }
 
@@ -142,16 +179,11 @@ fn walk(v: &mut Value, at: &mut Vec<Segment>, schema: Option<&Schema>, fetch: &m
             return Err(fail("names one of nova's own keys, which must not become configuration".into()));
         }
 
-        let mut text = fetch(r).map_err(fail)?;
-        if text.ends_with('\n') {
-            text.pop();
-            if text.ends_with('\r') {
-                text.pop();
-            }
-        }
+        let fetched = fetch(r).map_err(fail)?;
+        let text = without_newline(&fetched).to_owned();
 
         let got = match schema {
-            Some(s) => input_value(s, &path, &text).map_err(|_| fail("is not a value of the type there".into()))?,
+            Some(s) => input_value(s, &path, &text),
             None => Value::String(text),
         };
         // Fetched text is a value, never another reference or a sealed value.

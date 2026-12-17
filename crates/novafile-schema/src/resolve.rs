@@ -947,31 +947,6 @@ impl Schema {
         self.run_root(v, Pass::RESOLVE).map(|(out, _)| out)
     }
 
-    /// Checks where `v` places `@file` and `@env` references (proposal 0013): `@file`
-    /// only where the type is classified, neither in a map key, set element or `@key`
-    /// field. Loaders run it on the stored value before they fetch anything, since the
-    /// fetched value no longer shows where it came from. Other issues are left to
-    /// resolution.
-    ///
-    /// # Errors
-    ///
-    /// The placement issues.
-    pub fn check_references(&self, v: &Value) -> Result<(), Vec<Issue>> {
-        if !v.contains_references() {
-            return Ok(());
-        }
-
-        // Partial: a missing field is not this check's business.
-        let issues: Vec<Issue> = match self.run_root(v, Pass::PARTIAL) {
-            Ok(_) => Vec::new(),
-            Err(issues) => issues
-                .into_iter()
-                .filter(|i| i.message == FILE_UNCLASSIFIED || i.message == REFERENCE_KEY)
-                .collect(),
-        };
-        if issues.is_empty() { Ok(()) } else { Err(issues) }
-    }
-
     /// Validate without materializing defaults.
     ///
     /// # Errors

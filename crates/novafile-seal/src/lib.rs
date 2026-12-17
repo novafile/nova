@@ -31,10 +31,10 @@ mod psk_provider;
 mod references;
 
 #[cfg(feature = "age")]
-pub use age_provider::{AGE_KIND, AgeIdentity, AgeRecipient};
+pub use age_provider::{AGE_KIND, AgeIdentity, AgeRecipient, parse_recipients};
 pub use document::{Document, input_value};
 pub use psk_provider::{PSK_KIND, PskKey};
-pub use references::{Sources, resolve_references};
+pub use references::{Sources, references, resolve_references, without_newline};
 #[cfg(feature = "passphrase")]
 mod passphrase_provider;
 #[cfg(feature = "passphrase")]

@@ -803,6 +803,20 @@ fn sealed_values() {
     assert!(sealed.contains("@seal age ") && sealed.contains("# Before sealing"), "{sealed}");
     assert!(secrets.iter().all(|s| !sealed.contains(s)), "{sealed}");
 
+    // The recipients file's keys (a break-glass key) get the data key too, and a secret
+    // key pasted into it is refused without being repeated.
+    let (glass, glass_public) = novafile_seal::AgeIdentity::generate();
+    let r = c.request(
+        "nova/seal",
+        json!({"uri": uri, "text": clear, "identity": identity, "recipients": format!("# break glass\n{glass_public}\n")}),
+    );
+    let with_glass = r["text"].as_str().unwrap();
+    assert_eq!(with_glass.matches("@seal age ").count(), 2, "{with_glass}");
+    let r = c.request("nova/unseal", json!({"uri": uri, "text": with_glass, "identity": glass}));
+    assert!(r["text"].as_str().unwrap().contains("4711"), "{r}");
+    let r = c.request_err("nova/seal", json!({"uri": uri, "text": clear, "identity": identity, "recipients": identity}));
+    assert!(r.contains("public keys") && !r.contains("AGE-SECRET-KEY-"), "{r}");
+
     // The open document is now sealed: no lint, and the hover names the type.
     c.notify(
         "textDocument/didChange",

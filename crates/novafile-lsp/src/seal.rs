@@ -45,6 +45,9 @@ pub(crate) struct Params {
     text: String,
     /// The text of an age identity file.
     identity: Option<String>,
+    /// The text of the user's recipients file: public keys every data key is wrapped
+    /// for, such as a break-glass key.
+    recipients: Option<String>,
     /// `nova/reseal`: the edited clear document.
     clear: Option<String>,
     /// `nova/setSecret`: the path of the value.
@@ -111,16 +114,33 @@ impl Server<'_> {
 
         let id = p.identity()?;
         let ids = [&id as &dyn Identity];
-        let recipients = id.recipients();
+        let required = novafile_seal::parse_recipients(p.recipients.as_deref().unwrap_or_default()).map_err(|e| format!("recipients file: {e}"))?;
+        let mut recipients = id.recipients();
+        for r in &required {
+            if !recipients.iter().any(|m| m.to_string() == r.to_string()) {
+                recipients.push(r.clone());
+            }
+        }
+
         let rs: Vec<&dyn Recipient> = recipients.iter().map(|r| r as &dyn Recipient).collect();
         let err = |e: novafile_seal::Error| e.to_string();
-        // The key to write under: the document's (checked), or a new one.
+        // The key to write under: the document's (checked) with the required recipients it
+        // lacks added, as `nvf seal` does, or a new one for the user and those recipients.
         let write_key = || -> Result<(DataKey, Vec<Stanza>), String> {
-            if doc.is_sealed() {
-                Ok((checked_key(&doc, &id, p.key_id.as_deref(), true)?, doc.stanzas.clone()))
-            } else {
-                doc.key_or_new(&ids, &rs).map_err(err)
+            if !doc.is_sealed() {
+                return doc.key_or_new(&ids, &rs).map_err(err);
             }
+
+            let key = checked_key(&doc, &id, p.key_id.as_deref(), true)?;
+            let mut stanzas = doc.stanzas.clone();
+            for r in &required {
+                let label = r.to_string();
+                if !doc.stanzas.iter().any(|s| s.kind == novafile_seal::AGE_KIND && s.label == label) {
+                    stanzas.push(r.wrap(&key).map_err(err)?);
+                }
+            }
+
+            Ok((key, stanzas))
         };
         match method {
             SEAL => {
@@ -146,7 +166,7 @@ impl Server<'_> {
             }
             SET_SECRET => {
                 let path = Path::parse(Params::field(p.path.as_ref(), "path")?)?;
-                let new = novafile_seal::input_value(&schema, &path, Params::field(p.value.as_ref(), "value")?).map_err(err)?;
+                let new = novafile_seal::input_value(&schema, &path, Params::field(p.value.as_ref(), "value")?);
                 let (key, stanzas) = write_key()?;
                 let sealed = doc.set(&schema, &key, &path, new).map_err(err)?;
                 Ok(json!({ "text": doc.render(None, &sealed, &stanzas).map_err(err)?, "keyId": key.id() }))

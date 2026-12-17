@@ -180,17 +180,7 @@ fn reference_key(r: novafile_value::Reference<'_>) -> String {
 pub fn references(src: &str) -> R<Vec<String>> {
     let doc = novafile_text::parse_document(src).map_err(|e| Error::parse("src", &e))?;
     let value = doc.value().map_err(|e| Error::parse("src", &e))?;
-    let mut out: Vec<String> = Vec::new();
-    // Fetching nothing visits every reference; the result is not used.
-    let _ = novafile_seal::resolve_references(&value, None, &mut |r| {
-        let k = reference_key(r);
-        if !out.contains(&k) {
-            out.push(k);
-        }
-
-        Ok(String::new())
-    });
-    Ok(out)
+    Ok(novafile_seal::references(&value).into_iter().map(reference_key).collect())
 }
 
 /// The document `src` with each `@env` and `@file` reference replaced by its text in

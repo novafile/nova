@@ -46,15 +46,8 @@ fn passphrase() -> R<Option<PassphraseKey>> {
         v.to_str().ok_or(format!("{PASSPHRASE_ENV} is not UTF-8"))?.to_owned()
     } else {
         // Never repeat the content in a message: it is the passphrase.
-        let mut t = std::fs::read_to_string(v).map_err(|e| format!("{name}: cannot read the file it names ({})", e.kind()))?;
-        if t.ends_with('\n') {
-            t.pop();
-            if t.ends_with('\r') {
-                t.pop();
-            }
-        }
-
-        t
+        let t = std::fs::read_to_string(v).map_err(|e| format!("{name}: cannot read the file it names ({})", e.kind()))?;
+        novafile_seal::without_newline(&t).to_owned()
     };
 
     PassphraseKey::new(&text).map(Some).map_err(|e| e.to_string().into())
@@ -270,13 +263,20 @@ fn pins(file: &Path) -> (Option<String>, Vec<String>, String) {
 /// Remembers `key` as the data key of `file`.
 fn pin(file: &Path, key: &DataKey) -> R<()> {
     let Some(path) = pins_file() else { return Ok(()) };
-    let (_, lines, name) = pins(file);
-    let mut lines: Vec<String> = lines.into_iter().filter(|l| l.split_once(' ').is_none_or(|(_, p)| p != name)).collect();
-    lines.push(format!("{} {name}", key.id()));
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
 
+    // Two runs pinning at once would each write back what they read, losing a pin.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let _lock = crate::lock(&path)?;
+    let (_, lines, name) = pins(file);
+    let mut lines: Vec<String> = lines.into_iter().filter(|l| l.split_once(' ').is_none_or(|(_, p)| p != name)).collect();
+    lines.push(format!("{} {name}", key.id()));
     write_atomic(&path, format!("{}\n", lines.join("\n")).as_bytes())
 }
 
@@ -441,29 +441,7 @@ pub(crate) fn required() -> R<(Vec<AgeRecipient>, Option<PathBuf>)> {
         Err(e) => return Err(format!("{}: cannot read the recipients file ({})", path.display(), e.kind()).into()),
     };
 
-    let mut out: Vec<AgeRecipient> = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        // Never repeat a line: it could be a secret key pasted by mistake.
-        if line.contains("AGE-SECRET-KEY-") {
-            return Err(format!(
-                "{}:{}: a secret key; the recipients file lists public keys (age1…) only. Remove it, and treat that key as exposed",
-                path.display(),
-                n + 1
-            )
-            .into());
-        }
-
-        let key = line.split('#').next().unwrap_or_default().trim();
-        if key.is_empty() {
-            continue;
-        }
-
-        let r: AgeRecipient = key.parse().map_err(|_| format!("{}:{}: not an age recipient (age1…)", path.display(), n + 1))?;
-        if !out.iter().any(|o| o.to_string() == r.to_string()) {
-            out.push(r);
-        }
-    }
-
+    let out = novafile_seal::parse_recipients(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((out, Some(path)))
 }
 
@@ -502,19 +480,16 @@ pub(crate) fn fetched(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: b
         },
     };
     // Without the schema nothing shows whether an @file stands in a classified place.
-    if schema.is_none() {
-        let mut reads_files = false;
-        let _ = novafile_seal::resolve_references(&l.value, None, &mut |r| {
-            reads_files |= matches!(r, novafile_value::Reference::File(_));
-            Ok(String::new())
-        });
-        if reads_files {
-            return Err(format!(
-                "{}: @file references are fetched only with the document's schema, which says where secrets may stand",
-                file.display()
-            )
-            .into());
-        }
+    if schema.is_none()
+        && novafile_seal::references(&l.value)
+            .iter()
+            .any(|r| matches!(r, novafile_value::Reference::File(_)))
+    {
+        return Err(format!(
+            "{}: @file references are fetched only with the document's schema, which says where secrets may stand",
+            file.display()
+        )
+        .into());
     }
 
     let value = novafile_seal::resolve_references(&l.value, schema, &mut |r| sources.fetch(r)).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -846,7 +821,7 @@ pub(crate) fn secret_set(file: &Path, path: &str, typed: bool, agent: bool) -> R
     let at = novafile_text::Path::parse(path)?;
     let mut input = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).map_err(|e| format!("stdin: {e}"))?;
-    let input = input.strip_suffix('\n').map_or(input.as_str(), |s| s.strip_suffix('\r').unwrap_or(s));
+    let input = novafile_seal::without_newline(&input);
     let new = if typed {
         // The message would show the value.
         novafile_text::parse_flow(input).map_err(|_| "stdin is not a NOVA flow value")?
