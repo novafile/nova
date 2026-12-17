@@ -156,9 +156,7 @@ fn data_key(stanzas: &[Stanza], file: &Path, agent: bool, use_: Use) -> R<DataKe
         eprintln!("warning: {}: {warning}", file.display());
     }
 
-    if !agent {
-        check_pin(file, &key, use_)?;
-    }
+    check_pin(file, &key, use_, agent)?;
 
     Ok(key)
 }
@@ -212,8 +210,10 @@ fn pin(file: &Path, key: &DataKey) -> R<()> {
 /// project. Anyone who can write the file can replace its data key with one they hold,
 /// and would then read every value sealed into it; so a write under a key that is not
 /// the remembered one is refused until `nvf secret trust`, and a read warns.
-fn check_pin(file: &Path, key: &DataKey, use_: Use) -> R<()> {
+/// Agents are checked against a remembered key but never remember one.
+fn check_pin(file: &Path, key: &DataKey, use_: Use, agent: bool) -> R<()> {
     match pins(file).0 {
+        None if agent => Ok(()),
         None => pin(file, key),
         Some(id) if id == key.id() => Ok(()),
         Some(_) => {
@@ -376,7 +376,7 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
     let personal = personal || novafile_seal::seals_personal(&o.value, &o.schema).map_err(|e| e.to_string())?;
     let clear = clear_places(&o.value, &o.schema, personal)?;
     let rotating = rotate != Rotate::No;
-    let (value, stanzas) = if o.stanzas.is_empty() || rotating {
+    let (value, stanzas, key) = if o.stanzas.is_empty() || rotating {
         let clear_value = if o.stanzas.is_empty() {
             o.value.clone()
         } else {
@@ -420,13 +420,11 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
         let key = DataKey::generate();
         let v = novafile_seal::seal(&clear_value, &o.schema, &key, personal).map_err(|e| e.to_string())?;
         let stanzas = wrap(&key, &rs)?;
-        // The new key is ours: remember it, so later writes pass.
-        pin(file, &key)?;
         if rotating {
             report_rotation(file, &key, &o.stanzas, &stanzas);
         }
 
-        (v, stanzas)
+        (v, stanzas, key)
     } else {
         let key = data_key(&o.stanzas, file, agent, Use::Write)?;
         let v = novafile_seal::seal(&o.value, &o.schema, &key, personal).map_err(|e| e.to_string())?;
@@ -447,10 +445,13 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
             print_recipients(&stanzas);
         }
 
-        (v, stanzas)
+        (v, stanzas, key)
     };
 
     write_atomic(file, render(&o.src, &value, &stanzas, file)?.as_bytes())?;
+    // A new key is ours: remember it once the file holds it, so later writes pass.
+    remember_after_write(file, &key, agent)?;
+
     if stanzas.len() == 1 && o.stanzas.len() <= 1 && !rotating {
         eprintln!(
             "note: only one key opens {}; add a second recipient (a teammate, or an offline backup key) with --recipient, or losing that key loses the values",
@@ -589,7 +590,6 @@ fn key_or_new(o: &Opened, file: &Path, agent: bool) -> R<(DataKey, Vec<Stanza>)>
 
     let key = DataKey::generate();
     let st = wrap(&key, &recipients(&[], false, agent)?)?;
-    pin(file, &key)?;
     Ok((key, st))
 }
 
@@ -624,7 +624,13 @@ pub(crate) fn secret_set(file: &Path, path: &str, typed: bool, agent: bool) -> R
         e => e.to_string(),
     })?;
 
-    write_atomic(file, render(&o.src, &v, &stanzas, file)?.as_bytes())
+    write_atomic(file, render(&o.src, &v, &stanzas, file)?.as_bytes())?;
+    remember_after_write(file, &key, agent)
+}
+
+/// After writing `file` sealed under `key`: remember the key, which may be new.
+fn remember_after_write(file: &Path, key: &DataKey, agent: bool) -> R<()> {
+    if agent { Ok(()) } else { pin(file, key) }
 }
 
 /// `nvf edit`: edit the clear document in `$EDITOR`, from a private temporary file
@@ -686,7 +692,8 @@ pub(crate) fn edit(file: &Path, agent: bool) -> R<()> {
         o.schema.validate(&edited).map_err(|i| unchanged(crate::issues(&i)))?;
         // Comments and layout come from the edited text, the `@seal` lines from the file.
         let v = resealed(&o, &edited, &key)?;
-        write_atomic(file, render(&edited_src, &v, &stanzas, file)?.as_bytes())
+        write_atomic(file, render(&edited_src, &v, &stanzas, file)?.as_bytes())?;
+        remember_after_write(file, &key, agent)
     })();
     let _ = std::fs::remove_dir_all(&private);
     result
@@ -704,12 +711,14 @@ fn inside_project(dir: &Path, file: &Path) -> bool {
     dir.starts_with(root)
 }
 
-/// `l` with its sealed values in clear, for `--reveal`; an error if there is no key.
-pub(crate) fn revealed(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: bool) -> R<Option<Loaded>> {
-    if !l.value.contains_sealed() {
-        return Ok(None);
-    }
-
+/// `l` with its sealed values in clear, for `--reveal`, or why not: there is no key.
+/// The caller fails only if what it prints still holds a sealed value.
+///
+/// # Errors
+///
+/// A document that does not unseal: a clear value where it seals values, a value that
+/// does not decrypt, a missing schema.
+pub(crate) fn revealed(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: bool) -> R<Result<Loaded, String>> {
     let found;
     let s = if let Some(s) = schema {
         s
@@ -719,11 +728,12 @@ pub(crate) fn revealed(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: 
     };
 
     let stanzas = stanzas_of(&l.directives)?;
-    // --reveal asked for clear values: without a key it fails, rather than hand on
-    // ciphertext where a script expects the secret.
-    let key = data_key(&stanzas, file, agent, Use::Read)?;
+    let key = match data_key(&stanzas, file, agent, Use::Read) {
+        Ok(k) => k,
+        Err(e) => return Ok(Err(e.0.to_string())),
+    };
     let value = novafile_seal::unseal(&l.value, s, &key).map_err(|e| format!("{}: {e}", file.display()))?;
-    Ok(Some(Loaded {
+    Ok(Ok(Loaded {
         directives: l.directives.iter().filter(|(n, _)| n != novafile_seal::SEAL_DIRECTIVE).cloned().collect(),
         value,
     }))

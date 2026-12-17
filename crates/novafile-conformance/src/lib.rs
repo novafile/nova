@@ -363,6 +363,7 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
                     novafile_seal::Error::Decrypt(_) => "decrypt",
                     novafile_seal::Error::Invalid(_) => "invalid",
                     novafile_seal::Error::Unplaced(_) => "unplaced",
+                    novafile_seal::Error::Clear(_) => "clear",
                     _ => "format",
                 };
 

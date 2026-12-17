@@ -1162,6 +1162,9 @@ struct View {
     hidden: usize,
     /// The key for pseudonyms and revision tokens, if one was needed and found.
     key: Option<RedactKey>,
+    /// Why sealed values stayed sealed under `--reveal`: no key. An error if the
+    /// output would show one, see [`View::check_unsealed`].
+    no_key: Option<String>,
 }
 
 impl View {
@@ -1171,6 +1174,16 @@ impl View {
             value: l.value.clone(),
             hidden: 0,
             key: None,
+            no_key: None,
+        }
+    }
+
+    /// Fails if `--reveal` asked for clear values, `out` (what will be printed) still
+    /// holds a sealed one, and there was no key: ciphertext must not pass for the secret.
+    fn check_unsealed(&self, out: &Value) -> R<()> {
+        match &self.no_key {
+            Some(why) if out.contains_sealed() => Err(why.clone().into()),
+            _ => Ok(()),
         }
     }
 
@@ -1200,19 +1213,25 @@ impl View {
 /// quietly send values to an agent; `--no-schema` continues there, and `--reveal` needs no schema.
 /// Outside agent mode this prints a warning and shows the values.
 fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, agent: bool) -> R<View> {
-    // Revealing opens sealed values (proposal 0012), if there is a key for them.
-    let opened;
-    let l = match (reveal, l.value.contains_sealed()) {
-        (Reveal::Redact, _) | (_, false) => l,
+    // Revealing opens sealed values (proposal 0012), if there is a key for them. A
+    // document with `@seal` lines counts even when no value is sealed: someone may have
+    // replaced them all with clear ones, which unsealing refuses.
+    let sealed = l.value.contains_sealed() || l.directives.iter().any(|(n, _)| n == novafile_seal::SEAL_DIRECTIVE);
+    let (opened, no_key) = match (reveal, sealed) {
+        (Reveal::Redact, _) | (_, false) => (None, None),
         _ => match seal::revealed(l, file, schema, agent)? {
-            Some(o) => {
-                opened = o;
-                &opened
-            }
-            None => l,
+            Ok(o) => (Some(o), None),
+            Err(why) => (None, Some(why)),
         },
     };
 
+    let mut v = view_of(opened.as_ref().unwrap_or(l), file, schema, reveal, no_schema, agent)?;
+    v.no_key = no_key;
+    Ok(v)
+}
+
+/// The view of `l`, whose sealed values are open if they could be.
+fn view_of(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, agent: bool) -> R<View> {
     if *reveal == Reveal::All {
         return Ok(View::plain(l));
     }
@@ -1278,6 +1297,7 @@ fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_sc
     Ok(View {
         value: r.for_output().clone(),
         hidden: r.count(),
+        no_key: None,
         key,
     })
 }
@@ -1605,6 +1625,7 @@ fn run(cli: Cli) -> R<ExitCode> {
                     let reveal = reveal_mode(classified.reveal.as_deref())?;
                     let l = decode(&file, input.clone(), InputFormat::Auto, None, false)?;
                     let v = view(&l, &file, None, &reveal, classified.no_schema, agent)?;
+                    v.check_unsealed(&v.value)?;
                     if v.hidden > 0 && refuses_placeholders(to) {
                         return Err(format!(
                             "{}: classified values are redacted, and this format cannot hold the placeholders; use --reveal",
@@ -1640,6 +1661,7 @@ fn run(cli: Cli) -> R<ExitCode> {
             let s = schema.as_deref().map(load_schema).transpose()?;
             let l = load_with(&file, from, s.as_ref(), strict)?;
             let v = view(&l, &file, s.as_ref(), &reveal, classified.no_schema, agent)?;
+            v.check_unsealed(&v.value)?;
             let name = to.to_possible_value().map(|v| v.get_name().to_owned()).unwrap_or_default();
             if v.hidden > 0 && refuses_placeholders(to) {
                 return Err(format!(
@@ -1761,6 +1783,7 @@ fn run(cli: Cli) -> R<ExitCode> {
             // The query runs on the redacted view, so a filter cannot test a hidden value.
             let v = view(&l, &file, None, &reveal, classified.no_schema, agent)?;
             let mut r = novafile_patch::get(&v.value, &path)?;
+            v.check_unsealed(&r.value)?;
             // The revision is always that of the stored document, never of the view.
             r.revision = revision(&l.value);
             r.token = v.token(&r.revision);
@@ -1978,6 +2001,8 @@ fn run(cli: Cli) -> R<ExitCode> {
                 view(&la, &a, None, &reveal, classified.no_schema, agent)?,
                 view(&lb, &b, None, &reveal, classified.no_schema, agent)?,
             );
+            va.check_unsealed(&va.value)?;
+            vb.check_unsealed(&vb.value)?;
             // Diff the stored values, then hide changes to classified values (proposal 0009.6.4):
             // a diff of two redacted views would not show that a hidden value changed.
             let mut d = novafile_patch::diff(&la.value, &lb.value);
@@ -2079,6 +2104,7 @@ fn run(cli: Cli) -> R<ExitCode> {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let stored = load(&file)?;
             let l = view(&stored, &file, None, &reveal, classified.no_schema, agent)?;
+            l.check_unsealed(&l.value)?;
             let c = HeuristicCounter;
             println!("{:<18} {:>9} {:>9}", "representation", "bytes", "~tokens");
             for (name, f) in [
