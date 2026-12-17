@@ -56,11 +56,16 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// As [`Document::key`], and [`Error::Provider`] if wrapping fails or a new key
-    /// has no recipient.
+    /// As [`Document::key`], [`Error::Provider`] if wrapping fails or a new key has no
+    /// recipient, and [`Error::KeyLost`] if the document holds sealed values without
+    /// `@seal` lines.
     pub fn key_or_new(&self, identities: &[&dyn Identity], recipients: &[&dyn Recipient]) -> Result<(DataKey, Vec<Stanza>), Error> {
         if self.is_sealed() {
             return Ok((self.key(identities)?, self.stanzas.clone()));
+        }
+
+        if self.value.contains_sealed() {
+            return Err(Error::KeyLost);
         }
 
         if recipients.is_empty() {
@@ -72,13 +77,15 @@ impl Document {
         Ok((key, stanzas))
     }
 
-    /// The stored value with every sealed value opened and checked against `schema`.
+    /// The stored value with every sealed value opened and checked against `schema`,
+    /// for editing: clear values where sealing would seal them pass, since the edit is
+    /// sealed again.
     ///
     /// # Errors
     ///
-    /// As [`crate::unseal`].
+    /// As [`crate::unseal_allowing_clear`].
     pub fn clear(&self, schema: &Schema, key: &DataKey) -> Result<Value, Error> {
-        crate::unseal(&self.value, schema, key)
+        crate::unseal_allowing_clear(&self.value, schema, key)
     }
 
     /// `clear` sealed again: unchanged values keep their ciphertexts, new and changed
@@ -98,7 +105,7 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// As [`Document::reseal`], [`Error::Format`] if `path` does not reach a place for
+    /// As [`Document::reseal`], [`Error::NoPlace`] if `path` does not reach a place for
     /// a value, and [`Error::Unclassified`] if the value would not be sealed.
     pub fn set(&self, schema: &Schema, key: &DataKey, path: &Path, new: Value) -> Result<Value, Error> {
         let clear = self.clear(schema, key)?;
@@ -110,7 +117,10 @@ impl Document {
             }],
             ..novafile_patch::Patch::default()
         };
-        let clear = novafile_patch::apply_unchecked(&clear, &set).map_err(|e| Error::Format(e.to_string()))?.value;
+        // The patch error would quote the operation, and with it the secret.
+        let clear = novafile_patch::apply_unchecked(&clear, &set)
+            .map_err(|_| Error::NoPlace(path.to_string()))?
+            .value;
         let sealed = self.reseal(schema, &clear, key)?;
         // Sealed, or inside a sealed value, where the path no longer reaches.
         if path.get(&sealed).is_ok_and(|v| v.as_sealed().is_none()) {

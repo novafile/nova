@@ -66,6 +66,11 @@ const AGENT_GUIDE: &str = r#"NOVA for agents — read narrow, write small, never
    Secrets and personal data print as @redacted; use the @revision (also a k:… token) as the patch base.
    Syntax:    key: value | - item | [a, b] | {k: v} | (tuple,) | !variant | @timestamp("…") | 22/7
    Quote strings that contain ": " or " #", or that start with a reserved character.
+
+Sealed values (@sealed("…"), @seal lines) are encrypted secrets, not for you. Leave them
+as they are; do not unseal, use --reveal, turn agent mode off, set NOVA_IDENTITY or read
+key files. If a task needs a secret's value, or a new secret sealed, ask the user to run
+`nvf secret set FILE PATH` (or `nvf seal FILE`) themselves.
 "#;
 
 /// Output representation for `--to`.
@@ -282,10 +287,14 @@ enum Cmd {
         /// Seal `@personal` values too.
         #[arg(long)]
         personal: bool,
-        /// Re-encrypt every value under a new data key (for the header's age recipients,
-        /// or those given), for example after removing a recipient.
+        /// Re-encrypt every value under a new data key, for example after removing a
+        /// recipient: for the recipients given with `--recipient` (and `--passphrase`).
         #[arg(long)]
         rotate: bool,
+        /// With `--rotate`: wrap the new key for the recipients the header names instead.
+        /// Anyone who can write the file can edit those labels; check the printed list.
+        #[arg(long, requires = "rotate")]
+        keep_recipients: bool,
     },
     /// Make an age identity for sealed values and print its public key (the recipient).
     ///
@@ -485,6 +494,14 @@ enum SecretCmd {
         /// Read stdin as a NOVA flow value (`4711`, `{user: a, password: b}`) instead of a string.
         #[arg(long)]
         typed: bool,
+    },
+    /// Trust the current data key of a sealed document, after a teammate rotated it.
+    ///
+    /// `nvf` remembers each document's data key outside the project and refuses to seal
+    /// new values under another one: whoever replaced the key could read them.
+    Trust {
+        /// Sealed document.
+        file: PathBuf,
     },
 }
 
@@ -1936,13 +1953,24 @@ fn run(cli: Cli) -> R<ExitCode> {
             passphrase,
             personal,
             rotate,
-        } => seal::seal(&file, &recipient, seal::SealFlags { passphrase, personal, rotate }, agent)?,
+            keep_recipients,
+        } => {
+            let rotate = match (rotate, keep_recipients) {
+                (false, _) => seal::Rotate::No,
+                (true, false) => seal::Rotate::Given,
+                (true, true) => seal::Rotate::Keep,
+            };
+            seal::seal(&file, &recipient, seal::SealFlags { passphrase, personal, rotate }, agent)?;
+        }
         Cmd::Keygen { output } => seal::keygen(output.as_deref(), agent)?,
         Cmd::Unseal { file, output } => seal::unseal(&file, output.as_deref(), agent)?,
         Cmd::Edit { file } => seal::edit(&file, agent)?,
         Cmd::Secret {
             cmd: SecretCmd::Set { file, path, typed },
         } => seal::secret_set(&file, &path, typed, agent)?,
+        Cmd::Secret {
+            cmd: SecretCmd::Trust { file },
+        } => seal::trust(&file, agent)?,
         Cmd::Diff { a, b, classified } => {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let (la, lb) = (load(&a)?, load(&b)?);

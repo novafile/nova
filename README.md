@@ -261,7 +261,8 @@ $ nvf get ops.nova 'services[id=api].db_url' --reveal -r
 ```
 
 - The data key is wrapped per recipient in `@seal` lines; values use XChaCha20-Poly1305, bound to their place (`services[id=api].db_url`), so a ciphertext moved to another field does not decrypt.
-- The identity comes from `NOVA_IDENTITY` (a key or a file) or `~/.config/nova/identities`. In agent mode only `NOVA_IDENTITY` counts, so an agent cannot unseal with a key it finds on disk.
+- The identity comes from `NOVA_IDENTITY` (a key or a file) or `~/.config/nova/identities`. In agent mode only an identity the host put in `NOVA_IDENTITY` counts, never the user's identity file. This prevents accidents; an agent that runs as you and wants the key can still read your files.
+- Anyone who can write the file is not trusted with the secrets: readers refuse clear values where a sealed document seals values, `nvf` remembers each document's data key outside the project and refuses to seal under a replaced one until `nvf secret trust`, and `--rotate` takes its recipients from `--recipient` (or, explicitly, `--keep-recipients`).
 - Without an age key, `NOVA_PASSPHRASE=… nvf seal --passphrase ops.nova` wraps the data key under a passphrase (Argon2id; cost and salt are in the `@seal argon2id(…)` line and cannot be lowered there). `NOVA_PASSPHRASE` then unseals.
 - `nvf edit` edits the clear document from a private temporary file, `nvf unseal` prints it, and `nvf patch` seals what it writes. Unchanged values keep their ciphertexts, so diffs stay small. `nvf lint` flags secrets still in clear (`classified-in-clear`).
 - Applications: `novafile_serde::from_str_with_schema_unseal(&text, &schema, &[&identity])` (feature `seal`; also in `novafile-facet`), or in JavaScript `unsealWithKey(src, schema, ageUnwrap(src, identity))`. Other key services plug in as `Identity` implementations, or JavaScript unwraps the key itself.

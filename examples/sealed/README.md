@@ -7,6 +7,15 @@ The schema decides what is sealed: every `@secret` value, and with `--personal` 
 `@personal` one. Comments and all other values stay readable, and a sealed `u16` comes
 back as an int checked against its type.
 
+| Word | Meaning |
+| --- | --- |
+| identity | Your secret key file (`AGE-SECRET-KEY-1…`), made by `nvf keygen`. Never commit it |
+| recipient | The public half of an identity (`age1…`); safe to share and listed in the file |
+| data key | One random key per document; it encrypts the values |
+| `@seal` line (stanza) | The data key, wrapped for one recipient |
+| classified | A value the schema marks `@secret` or `@personal` |
+| `@personal` | Personal data; sealed only with `--personal` |
+
 | File | What it is |
 | --- | --- |
 | [`app.novs`](app.novs) | The schema: `db.password`, `services[].api_token` and `services[].pin` are `@secret`, `on_call` is `@personal` |
@@ -44,27 +53,53 @@ services:
 - **Decryption.** A reader unwraps the data key with its identity, decrypts each value,
   and validates the clear document against the schema, so a sealed `70000` for a `u16`
   fails like any other invalid value.
+- **Readers trust the file only so far.** Anyone who can write the file can replace a
+  sealed value with a clear one, or the data key with one they hold. Readers refuse a
+  clear value where a sealed document seals values, and `nvf` remembers each document's
+  data key outside the project (`~/.config/nova/known-keys`): it refuses to seal new
+  values under another key until you run `nvf secret trust FILE`, since whoever replaced
+  it would read them. Rotation never trusts the header's labels silently.
 - **Agents.** In agent mode (`--agent`, or a detected coding agent) `nvf` uses only an
-  identity the host put in `NOVA_IDENTITY` (or a passphrase in `NOVA_PASSPHRASE`), never a
-  key file it finds on disk, and does not make keys.
+  identity the host put in `NOVA_IDENTITY` (or a passphrase in `NOVA_PASSPHRASE`), never
+  the user's identity file, and does not make keys. This prevents accidents; it does not
+  stop an agent that runs as you and wants the key, which can read your files. Agents:
+  leave sealed values alone and ask the user (`nvf guide`).
 
 ## With the CLI
 
 ```sh
 nvf keygen                     # writes ~/.config/nova/identities (0600), prints the age1… public key
 nvf seal app.nova              # seal every @secret still in clear; or --recipient age1… per person or machine
-grep -c correct-horse app.nova # 0
 nvf get app.nova db            # password: @redacted
-nvf get app.nova 'services[id=bank]' --reveal                    # unsealed: pin: 4711
+nvf get app.nova 'services[id=bank]' --reveal      # the clear values; fails without a key
 printf %s "$TOKEN" | nvf secret set app.nova 'services[id=stripe].api_token'   # one value, never in a file
+nvf secret set app.nova 'services[id=bank].pin' --typed < pin.txt             # non-strings: --typed
 nvf edit app.nova              # $EDITOR on a private clear copy outside the project; reseals on exit
-nvf unseal app.nova            # the clear document on stdout; never written in place
+nvf unseal app.nova            # the clear document on stdout; -o only outside the project (0600)
 nvf seal app.nova --recipient age1…   # give another person or a deploy machine access
-nvf seal app.nova --rotate     # new data key, every value re-encrypted
-read -rs NOVA_PASSPHRASE; export NOVA_PASSPHRASE
-nvf seal app.nova --passphrase # also (or only) unwrappable with the passphrase: @seal argon2id(…)
+nvf seal app.nova --rotate --recipient age1… --recipient age1…   # new data key for exactly these
+nvf seal app.nova --rotate --keep-recipients                     # new data key for the header's recipients
+nvf secret trust app.nova      # after a teammate rotated: accept the new data key
+NOVA_PASSPHRASE="$(cat /run/secrets/nova)" nvf seal app.nova --passphrase   # also unwrappable with a passphrase
 nvf lint app.nova              # classified-in-clear: a @secret stored in clear
 ```
+
+### Joining a team
+
+1. Run `nvf keygen` and send the printed `age1…` public key to someone who can unseal the file.
+2. They run `nvf seal app.nova --recipient age1…` and commit; the file gains one `@seal` line.
+3. You pull; `nvf get app.nova db --reveal` now works.
+
+To remove someone, rotate for everyone else by name (`--rotate --recipient …`), then rotate
+the secrets themselves: they saw the values. Keep at least two recipients, for example a
+teammate or an offline backup key: losing the only key loses the values.
+
+### Merges and CI
+
+A branch that seals a value under the old key, merged after a rotation, merges cleanly in
+git but does not decrypt. Run `nvf unseal app.nova > /dev/null` in CI to catch it, and seal
+such a value again from its clear value. In CI, put the key in the secret store and pass
+it as `NOVA_IDENTITY` (the key text, or a file path); `--reveal` fails without it.
 
 Run the whole round trip with `sh demo.sh` (or `NVF=../../target/debug/nvf sh demo.sh`).
 It works in a temporary directory with its own key.
@@ -77,7 +112,9 @@ control history: `nvf seal` reminds you to rotate them.
 Rust, with the `seal` feature of `novafile-serde` (or of `novafile`):
 
 ```rust
+// NOVA_IDENTITY holds the key text here; read the file first if it names one.
 let identity = novafile_seal::AgeIdentity::parse(&std::env::var("NOVA_IDENTITY")?)?;
+let schema = novafile_schema::parse_schema(&std::fs::read_to_string("app.novs")?)?;
 let app: App = novafile_serde::from_str_with_schema_unseal(&text, &schema, &[&identity])?;
 ```
 
@@ -94,11 +131,11 @@ const clear = unsealWithKey(src, schemaText, key);
 ```
 
 ```sh
-NOVA_IDENTITY=~/.config/nova/identities node unseal.mjs app.nova app.novs
+NOVA_IDENTITY="$CI_NOVA_KEY" node unseal.mjs app.nova app.novs   # the key from your secret store
 ```
 
-Keep the identity out of the repository: in the environment, a secret mount or the CI
-secret store.
+Keep the identity out of the repository: in a secret mount or the CI secret store. Do not
+export it in your shell profile, where every agent you start inherits it.
 
 ## In VS Code
 
@@ -113,5 +150,8 @@ reads the identity from `NOVA_IDENTITY` or `~/.config/nova/identities`, like `nv
   password box and seals it straight into the file.
 - Hovering a sealed value shows its type; with `novafile.sealed.revealInHover` it also
   offers **Reveal**, which shows the clear value once in a dialog.
-
-AI assistants in the editor can read open tabs: close the clear tab when you are done.
+- In the clear tab, classified values are blacked out until you select them
+  (`novafile.sealed.blackout`). This only hides them on screen: AI assistants and other
+  extensions in the editor can still read the tab's text, so close it when you are done.
+- The extension remembers each document's data key and asks before sealing under a new
+  one, like `nvf secret trust`.

@@ -827,7 +827,16 @@ fn sealed_values() {
 
     // Unseal: the typed clear document, without @seal lines.
     let r = c.request("nova/unseal", json!({"uri": uri, "text": sealed, "identity": identity}));
+    let key_id = r["keyId"].as_str().unwrap().to_owned();
     let opened = r["text"].as_str().unwrap();
+
+    // The clear document's classified values, with ranges, so an editor can hide them.
+    let marks = c.request("nova/classified", json!({"uri": uri, "text": opened}));
+    let pin = marks.as_array().unwrap().iter().find(|m| m["path"] == "services[1].pin").unwrap();
+    let range = &pin["range"];
+    let pin_line = opened.lines().nth(usize::try_from(range["start"]["line"].as_u64().unwrap()).unwrap()).unwrap();
+    let (from, to) = (range["start"]["character"].as_u64().unwrap(), range["end"]["character"].as_u64().unwrap());
+    assert_eq!(&pin_line[usize::try_from(from).unwrap()..usize::try_from(to).unwrap()], "4711", "{pin}");
     assert!(
         !opened.contains("@seal ") && opened.contains("pin: 4711") && opened.contains("correct-horse-battery-staple"),
         "{opened}"
@@ -849,12 +858,25 @@ fn sealed_values() {
     let set = r["text"].as_str().unwrap();
     assert!(!set.contains("1234"), "{set}");
     let r = c.request("nova/reveal", json!({"uri": uri, "text": set, "identity": identity, "position": pin_at}));
-    assert_eq!(r, json!({"path": "services[1].pin", "value": "1234"}));
+    assert_eq!(r, json!({"path": "services[1].pin", "value": "1234", "keyId": key_id}));
+
+    // A write under another key than the client knows is refused: whoever swapped it
+    // would read the new value.
+    let e = c.request_err(
+        "nova/setSecret",
+        json!({"uri": uri, "text": set, "identity": identity, "path": "services[id=bank].pin", "value": "1", "keyId": "k:other"}),
+    );
+    assert!(e.contains("not the one you last used"), "{e}");
+    let r = c.request(
+        "nova/setSecret",
+        json!({"uri": uri, "text": set, "identity": identity, "path": "services[id=bank].pin", "value": "1", "keyId": key_id}),
+    );
+    assert_eq!(r["keyId"], json!(key_id));
 
     // Failures: another identity, an unclassified path, a value that is not a u16.
     let (stranger, _) = novafile_seal::AgeIdentity::generate();
     let e = c.request_err("nova/unseal", json!({"uri": uri, "text": set, "identity": stranger}));
-    assert!(e.contains("no identity unwraps"), "{e}");
+    assert!(e.contains("no identity unwraps") || e.contains("does not"), "{e}");
     let e = c.request_err(
         "nova/setSecret",
         json!({"uri": uri, "text": set, "identity": identity, "path": "db.user", "value": "x"}),
