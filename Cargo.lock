@@ -2075,6 +2075,7 @@ dependencies = [
  "novafile-schema",
  "novafile-text",
  "novafile-value",
+ "sha2 0.11.3",
 ]
 
 [[package]]

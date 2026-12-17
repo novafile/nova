@@ -253,7 +253,8 @@ fn union_values_must_stay_classified() {
     let int = novafile_seal::seal_value(&Value::Int(5), &s, &Path::parse("either").unwrap(), &key).unwrap();
     let mut doc = novafile_text::parse("owner: {name: Ada, token: t}\n").unwrap();
     doc.as_record_mut().unwrap().set("either", int);
-    assert!(matches!(unseal(&doc, &s, &key), Err(Error::Unplaced(p)) if p == "either"));
+    // The clear token is not the point here.
+    assert!(matches!(novafile_seal::unseal_allowing_clear(&doc, &s, &key), Err(Error::Unplaced(p)) if p == "either"));
 }
 
 /// `@seal` lines carry the mechanism's parameters, which round-trip and are checked.
@@ -344,4 +345,62 @@ fn passphrase_provider() {
     assert!(matches!(pass.unwrap(&with("salt", "AAAAAAAAAAAAAAAAAAAAAA==")), Err(Error::Provider(_))));
     assert!(matches!(pass.unwrap(&with("salt", "AAAA")), Err(Error::Format(_))));
     assert!(PassphraseKey::new("").is_err());
+}
+
+/// Readers refuse a clear value where a sealed document seals values: a writer without
+/// the key could have swapped a token. Editors may still open it, to seal it.
+#[test]
+fn clear_values_in_sealed_documents_are_refused() {
+    let s = schema();
+    let key = DataKey::generate();
+    let sealed = seal(&novafile_text::parse(DOC).unwrap(), &s, &key, false).unwrap();
+    let mut forged = sealed.clone();
+    *novafile_patch::get_mut(&mut forged, &Path::parse("services[0].db_url").unwrap()).unwrap() = Value::String("attacker".into());
+    assert!(matches!(unseal(&forged, &s, &key), Err(Error::Clear(p)) if p == ["services[0].db_url"]));
+    assert!(novafile_seal::unseal_allowing_clear(&forged, &s, &key).is_ok());
+    assert!(unseal(&sealed, &s, &key).is_ok());
+}
+
+/// A stanza that fails does not hide one that works; errors show only if none does.
+#[test]
+fn failing_stanzas_do_not_block_others() {
+    use novafile_seal::PskKey;
+    let key = DataKey::generate();
+    let psk = PskKey::new("ci", &[1; 32]).unwrap();
+    let good = psk.wrap(&key).unwrap();
+    let junk = novafile_seal::Stanza::parse("psk(id=ci) AAAA").unwrap();
+    let ids = [&psk as &dyn Identity];
+    assert_eq!(novafile_seal::unwrap_key_at(&[junk.clone(), good], &ids).unwrap(), (key, 1));
+    assert!(matches!(unwrap_key(&[junk], &ids), Err(Error::Format(_))));
+    assert!(matches!(unwrap_key(&[], &ids), Err(Error::NoKey)));
+}
+
+/// A document with sealed values but no `@seal` lines gets no new key; key ids are
+/// stable per key and differ between keys.
+#[test]
+fn lost_keys_are_not_replaced() {
+    let s = schema();
+    let key = DataKey::generate();
+    let sealed = seal(&novafile_text::parse(DOC).unwrap(), &s, &key, false).unwrap();
+    let src = novafile_text::render_preserving(DOC, &sealed, novafile_text::Profile::Human).unwrap();
+    let doc = novafile_seal::Document::parse(&src).unwrap();
+    let (_, recipient) = AgeIdentity::generate();
+    assert!(matches!(doc.key_or_new(&[], &[&recipient as &dyn Recipient]), Err(Error::KeyLost)));
+    assert_eq!(key.id(), key.id());
+    assert_ne!(key.id(), DataKey::generate().id());
+    assert!(key.id().starts_with("k:") && key.id().len() == 18);
+}
+
+/// Setting a value at a path that reaches nothing does not repeat the value.
+#[test]
+fn set_errors_do_not_repeat_the_value() {
+    let s = schema();
+    let key = DataKey::generate();
+    let sealed = seal(&novafile_text::parse(DOC).unwrap(), &s, &key, false).unwrap();
+    let src = novafile_text::render_preserving(DOC, &sealed, novafile_text::Profile::Human).unwrap();
+    let doc = novafile_seal::Document::parse(&src).unwrap();
+    let e = doc
+        .set(&s, &key, &Path::parse("services[id=nope].db_url").unwrap(), Value::String("hunter2".into()))
+        .unwrap_err();
+    assert!(!e.to_string().contains("hunter2"), "{e}");
 }

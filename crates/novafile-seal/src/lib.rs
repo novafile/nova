@@ -81,6 +81,14 @@ pub enum Error {
     Provider(String),
     /// A value set at this path would be stored in clear: the schema does not classify it.
     Unclassified(String),
+    /// A sealed document holds clear values where sealing would seal them: someone
+    /// without the key wrote them, or they were never sealed. The paths.
+    Clear(Vec<String>),
+    /// The document holds sealed values but no `@seal` line: a new data key would make
+    /// them unreadable for good.
+    KeyLost,
+    /// The path reaches no place for a value.
+    NoPlace(String),
 }
 
 impl fmt::Display for Error {
@@ -94,13 +102,25 @@ impl fmt::Display for Error {
 
                 Ok(())
             }
-            Error::Decrypt(p) => write!(f, "sealed value at {p} does not decrypt: wrong key, or the value was changed or moved"),
+            Error::Decrypt(p) => write!(
+                f,
+                "sealed value at {p} does not decrypt: wrong key, or the value was changed or moved, or sealed under another data key (a branch merged after a rotation; seal it again from its clear value)"
+            ),
             Error::Unplaced(p) if p.is_empty() => f.write_str("sealed value in a place without a class"),
             Error::Unplaced(p) => write!(f, "sealed value at {p} opens to a value whose type is not classified"),
             Error::NoKey => f.write_str("no identity unwraps the data key of any @seal line"),
             Error::Format(m) => write!(f, "malformed sealed data: {m}"),
             Error::Provider(m) => write!(f, "key provider: {m}"),
             Error::Unclassified(p) => write!(f, "{p} is not classified by the schema, so it would be stored in clear"),
+            Error::Clear(paths) => write!(
+                f,
+                "{} hold(s) a clear value where this sealed document seals values; someone without the key may have written it. Check it, then seal it with `nvf seal`",
+                paths.join(", ")
+            ),
+            Error::KeyLost => f.write_str(
+                "the document holds sealed values but no @seal line, so their key is lost; restore the @seal lines (from version control) instead of sealing under a new key",
+            ),
+            Error::NoPlace(p) => write!(f, "{p} reaches no place for a value"),
         }
     }
 }
@@ -134,6 +154,17 @@ impl DataKey {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// A short public name of this key, `k:` and 16 base64url characters of a SHA-256
+    /// over it: tools pin it to notice when a document's key was replaced. It reveals
+    /// nothing about the key.
+    #[must_use]
+    pub fn id(&self) -> String {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::new().chain_update(b"nova-data-key-id/1\0").chain_update(self.0).finalize();
+        format!("k:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..12]))
     }
 
     /// The cipher under this key.
@@ -305,15 +336,43 @@ pub fn wrap_key(key: &DataKey, recipients: &[&dyn Recipient]) -> Result<Vec<Stan
 ///
 /// Returns [`Error::NoKey`] if none does, or the first provider error.
 pub fn unwrap_key(stanzas: &[Stanza], identities: &[&dyn Identity]) -> Result<DataKey, Error> {
-    for s in stanzas {
+    unwrap_key_at(stanzas, identities).map(|(k, _)| k)
+}
+
+/// At most this many `argon2id` stanzas are tried per document: each costs up to
+/// 256 MiB and seconds, and anyone who can write the file can add them.
+const MAX_PASSPHRASE_TRIES: usize = 2;
+
+/// The data key and the index of the stanza that held it. A stanza that fails (junk,
+/// another key, a wrong passphrase) does not stop the others from being tried; its
+/// error is reported only if none unwraps.
+///
+/// # Errors
+///
+/// As [`unwrap_key`].
+pub fn unwrap_key_at(stanzas: &[Stanza], identities: &[&dyn Identity]) -> Result<(DataKey, usize), Error> {
+    let mut first_error = None;
+    let mut passphrase_tries = 0;
+    for (n, s) in stanzas.iter().enumerate() {
+        if s.kind == "argon2id" {
+            passphrase_tries += 1;
+            if passphrase_tries > MAX_PASSPHRASE_TRIES {
+                continue;
+            }
+        }
+
         for i in identities {
-            if let Some(k) = i.unwrap(s)? {
-                return Ok(k);
+            match i.unwrap(s) {
+                Ok(Some(k)) => return Ok((k, n)),
+                Ok(None) => {}
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
         }
     }
 
-    Err(Error::NoKey)
+    Err(first_error.unwrap_or(Error::NoKey))
 }
 
 /// Every classified place of `v`, with its path in `v`, its stable path and its class.
@@ -493,8 +552,26 @@ pub fn seals_personal(v: &Value, schema: &Schema) -> Result<bool, Error> {
 ///
 /// Returns [`Error::Decrypt`] for a value that does not decrypt, [`Error::Unplaced`]
 /// for a sealed value in a place without its own class, and [`Error::Invalid`] if
-/// `v` or the unsealed result does not conform to `schema`.
+/// `v` or the unsealed result does not conform to `schema`; [`Error::Clear`] if a
+/// value sealing would seal is in clear, which in a sealed document means someone
+/// without the key may have written it.
 pub fn unseal(v: &Value, schema: &Schema, key: &DataKey) -> Result<Value, Error> {
+    let personal = seals_personal(v, schema)?;
+    let clear = clear_places(v, schema, personal)?;
+    if !clear.is_empty() {
+        return Err(Error::Clear(clear.iter().map(ToString::to_string).collect()));
+    }
+
+    unseal_allowing_clear(v, schema, key)
+}
+
+/// As [`unseal`], but clear values where sealing would seal them pass: for tools that
+/// seal the result again, such as an editor of the clear document.
+///
+/// # Errors
+///
+/// As [`unseal`], without [`Error::Clear`].
+pub fn unseal_allowing_clear(v: &Value, schema: &Schema, key: &DataKey) -> Result<Value, Error> {
     let mut out = v.clone();
     let mut opened: Vec<Path> = Vec::new();
     // Each round opens the sealed values that classification reaches; one sealed inside

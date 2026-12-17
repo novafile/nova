@@ -10,7 +10,7 @@
 use crate::{Server, Src, parse_data};
 use lsp_types::{CodeAction, CodeActionKind, CodeActionOrCommand, Command, Position, Range, Uri};
 use novafile_schema::Schema;
-use novafile_seal::{AgeIdentity, Document, Identity, Recipient};
+use novafile_seal::{AgeIdentity, DataKey, Document, Identity, Recipient, Stanza};
 use novafile_text::Path;
 use novafile_text::spans::offset_of_utf16;
 use serde::Deserialize;
@@ -27,7 +27,9 @@ pub(crate) const RESEAL: &str = "nova/reseal";
 pub(crate) const SET_SECRET: &str = "nova/setSecret";
 /// The clear value at a position: `{ uri, text, identity, position }` → `{ path, value }`.
 pub(crate) const REVEAL: &str = "nova/reveal";
-/// The classified values present: `{ uri, text }` → `[{ path, class, sealed }]`.
+/// The classified values present: `{ uri, text }` → `[{ path, class, sealed, range }]`, the
+/// range covering the value only.
+/// `text` may be a clear document of `uri`, for an editor that hides its values.
 pub(crate) const CLASSIFIED: &str = "nova/classified";
 
 /// Every method of this module.
@@ -54,7 +56,15 @@ pub(crate) struct Params {
     /// `nova/seal`: seal `@personal` values too.
     #[serde(default)]
     personal: bool,
+    /// The id of the data key the client last used for this document (`keyId` of an
+    /// earlier result). Writes under another key are refused: whoever replaced the key
+    /// could read what is sealed next.
+    key_id: Option<String>,
 }
+
+/// Starts the error of a write under a data key other than the client's `keyId`;
+/// clients ask the user to trust the new key and send its id.
+pub(crate) const KEY_CHANGED: &str = "the data key of this document is not the one you last used";
 
 impl Params {
     /// The identity, which every method but `nova/classified` needs.
@@ -81,11 +91,17 @@ impl Server<'_> {
             let marks = schema
                 .classify_source(&doc.value)
                 .map_err(|_| "the document does not conform to its schema".to_owned())?;
+            let parsed = parse_data(&p.text).ok().flatten();
+            let src = &Src::new(&p.text);
             let list: Vec<Json> = marks
                 .iter()
                 .map(|(path, class)| {
                     let sealed = path.get(&doc.value).is_ok_and(|v| v.as_sealed().is_some());
-                    json!({ "path": path.to_string(), "class": class.to_string(), "sealed": sealed })
+                    let range = parsed
+                        .as_ref()
+                        .and_then(|d| d.spans.closest(path).filter(|sp| sp.path == *path))
+                        .map(|sp| crate::range(src, sp.value_start(&p.text), sp.end));
+                    json!({ "path": path.to_string(), "class": class.to_string(), "sealed": sealed, "range": range })
                 })
                 .collect();
             return Ok(Json::Array(list));
@@ -96,40 +112,50 @@ impl Server<'_> {
         let recipients = id.recipients();
         let rs: Vec<&dyn Recipient> = recipients.iter().map(|r| r as &dyn Recipient).collect();
         let err = |e: novafile_seal::Error| e.to_string();
+        // The key to write under: the document's (checked), or a new one.
+        let write_key = || -> Result<(DataKey, Vec<Stanza>), String> {
+            if doc.is_sealed() {
+                Ok((checked_key(&doc, &id, p.key_id.as_deref(), true)?, doc.stanzas.clone()))
+            } else {
+                doc.key_or_new(&ids, &rs).map_err(err)
+            }
+        };
         match method {
             SEAL => {
-                let (key, stanzas) = doc.key_or_new(&ids, &rs).map_err(err)?;
+                let (key, stanzas) = write_key()?;
                 let personal = p.personal || novafile_seal::seals_personal(&doc.value, &schema).map_err(err)?;
                 let clear = novafile_seal::clear_places(&doc.value, &schema, personal).map_err(err)?;
                 let sealed = novafile_seal::seal(&doc.value, &schema, &key, personal).map_err(err)?;
-                Ok(json!({ "text": doc.render(None, &sealed, &stanzas).map_err(err)?, "sealed": clear.len() }))
+                Ok(json!({ "text": doc.render(None, &sealed, &stanzas).map_err(err)?, "sealed": clear.len(), "keyId": key.id() }))
             }
             UNSEAL => {
-                let clear = doc.clear(&schema, &doc.key(&ids).map_err(err)?).map_err(err)?;
-                Ok(json!({ "text": doc.render(None, &clear, &[]).map_err(err)? }))
+                let key = checked_key(&doc, &id, p.key_id.as_deref(), false)?;
+                let clear = doc.clear(&schema, &key).map_err(err)?;
+                Ok(json!({ "text": doc.render(None, &clear, &[]).map_err(err)?, "keyId": key.id() }))
             }
             RESEAL => {
                 let layout = Params::field(p.clear.as_ref(), "clear")?;
                 let clear = novafile_text::parse_document(layout)
                     .and_then(|d| d.value())
                     .map_err(|e| format!("the clear document does not parse: {e}"))?;
-                let (key, stanzas) = doc.key_or_new(&ids, &rs).map_err(err)?;
+                let (key, stanzas) = write_key()?;
                 let sealed = doc.reseal(&schema, &clear, &key).map_err(err)?;
-                Ok(json!({ "text": doc.render(Some(layout), &sealed, &stanzas).map_err(err)? }))
+                Ok(json!({ "text": doc.render(Some(layout), &sealed, &stanzas).map_err(err)?, "keyId": key.id() }))
             }
             SET_SECRET => {
                 let path = Path::parse(Params::field(p.path.as_ref(), "path")?)?;
                 let new = novafile_seal::input_value(&schema, &path, Params::field(p.value.as_ref(), "value")?).map_err(err)?;
-                let (key, stanzas) = doc.key_or_new(&ids, &rs).map_err(err)?;
+                let (key, stanzas) = write_key()?;
                 let sealed = doc.set(&schema, &key, &path, new).map_err(err)?;
-                Ok(json!({ "text": doc.render(None, &sealed, &stanzas).map_err(err)? }))
+                Ok(json!({ "text": doc.render(None, &sealed, &stanzas).map_err(err)?, "keyId": key.id() }))
             }
             REVEAL => {
                 let pos = p.position.ok_or("missing parameter `position`")?;
                 let path = sealed_path_at(&p.text, pos).ok_or("no sealed value here")?;
-                let clear = doc.clear(&schema, &doc.key(&ids).map_err(err)?).map_err(err)?;
+                let key = checked_key(&doc, &id, p.key_id.as_deref(), false)?;
+                let clear = doc.clear(&schema, &key).map_err(err)?;
                 let value = path.get(&clear).map_err(|e| e.to_string())?;
-                Ok(json!({ "path": path.to_string(), "value": novafile_text::flow_string(value) }))
+                Ok(json!({ "path": path.to_string(), "value": novafile_text::flow_string(value), "keyId": key.id() }))
             }
             _ => Err(format!("unknown method {method}")),
         }
@@ -145,6 +171,34 @@ impl Server<'_> {
         self.find_schema(reference, &p.uri)?
             .ok_or_else(|| format!("no schema in the workspace can read `{reference}`; sealing needs it"))
     }
+}
+
+/// The data key of the sealed `doc`, unwrapped with `id`. For a write it must be the key
+/// the client expects (if it names one), and the `@seal` line `id` opens must name `id`
+/// in its label: a label someone edited would mislead a later rotation.
+fn checked_key(doc: &Document, id: &AgeIdentity, expected: Option<&str>, write: bool) -> Result<DataKey, String> {
+    let (key, at) = novafile_seal::unwrap_key_at(&doc.stanzas, &[id as &dyn Identity]).map_err(|e| e.to_string())?;
+    if !write {
+        return Ok(key);
+    }
+
+    if expected.is_some_and(|e| e != key.id()) {
+        return Err(format!(
+            "{KEY_CHANGED} (a teammate rotated it, or someone replaced it to read what you seal next); check the history of its @seal lines before you trust it"
+        ));
+    }
+
+    let stanza = &doc.stanzas[at];
+    let mine: Vec<String> = id.recipients().iter().map(ToString::to_string).collect();
+    if stanza.kind == novafile_seal::AGE_KIND && !stanza.label.is_empty() && !mine.contains(&stanza.label) {
+        return Err(format!(
+            "the @seal line your key opens is labelled {}, but your key is {}: someone edited the header",
+            stanza.label,
+            mine.join(", ")
+        ));
+    }
+
+    Ok(key)
 }
 
 /// The path of the sealed value at `pos` in `text`, or of the sealed value that holds it.

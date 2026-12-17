@@ -19,8 +19,9 @@ const DEFAULT_COST: Cost = Cost { m: 65_536, t: 3, p: 4 };
 /// The least cost a reader accepts, so a header cannot downgrade it (OWASP minimum).
 const MIN_COST: Cost = Cost { m: 19_456, t: 2, p: 1 };
 
-/// The most a reader spends, so a hostile header cannot exhaust memory or time: 1 GiB.
-const MAX_COST: Cost = Cost { m: 1_048_576, t: 16, p: 16 };
+/// The most a reader spends, so a hostile header cannot exhaust memory or time:
+/// 256 MiB, 8 passes, 8 lanes. `unwrap_key` tries at most two such stanzas.
+const MAX_COST: Cost = Cost { m: 262_144, t: 8, p: 8 };
 
 /// Length of a new salt; readers accept 16 to 64 bytes.
 const SALT_LEN: usize = 16;

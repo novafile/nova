@@ -30,20 +30,34 @@ fn passphrase() -> R<Option<PassphraseKey>> {
 /// environment, so an agent cannot unseal with a key it found on disk.
 fn identity(agent: bool) -> R<Option<AgeIdentity>> {
     if let Some(v) = std::env::var_os(IDENTITY_ENV).filter(|v| !v.is_empty()) {
+        // Never repeat the value in a message: it may be the key itself.
         let v = v.to_str().ok_or(format!("{IDENTITY_ENV} is not UTF-8"))?;
-        let text = if v.trim_start().starts_with("AGE-SECRET-KEY-") {
+        let text = if v.contains("AGE-SECRET-KEY-") || v.contains('\n') {
             v.to_owned()
+        } else if v.trim_start().starts_with("age1") {
+            return Err(format!(
+                "{IDENTITY_ENV} holds a public key (a recipient); it needs the secret key (AGE-SECRET-KEY-1…) or the path of an identity file"
+            )
+            .into());
         } else {
-            read_text(Path::new(v))?
+            let path = Path::new(v);
+            // Agents use what the host gave them, not the user's own file under another name.
+            if agent && default_identity_file().is_some_and(|d| same_file(&d, path)) {
+                return Err(AGENT_REFUSAL.into());
+            }
+
+            std::fs::read_to_string(path).map_err(|e| format!("{IDENTITY_ENV}: cannot read the identity file it names ({})", e.kind()))?
         };
-        return AgeIdentity::parse(&text).map(Some).map_err(|e| format!("{IDENTITY_ENV}: {e}").into());
+        return AgeIdentity::parse(&text)
+            .map(Some)
+            .map_err(|_| format!("{IDENTITY_ENV}: not an age identity").into());
     }
 
     if agent {
         return Ok(None);
     }
 
-    let Some(path) = novafile_schema::catalog::config_dir().map(|d| d.join("nova").join("identities")) else {
+    let Some(path) = default_identity_file() else {
         return Ok(None);
     };
 
@@ -55,6 +69,15 @@ fn identity(agent: bool) -> R<Option<AgeIdentity>> {
         .map(Some)
         .map_err(|e| format!("{}: {e}", path.display()).into())
 }
+
+/// The user's own identity file, `nova/identities` in the configuration directory.
+fn default_identity_file() -> Option<PathBuf> {
+    novafile_schema::catalog::config_dir().map(|d| d.join("nova").join("identities"))
+}
+
+/// What agents are told when a step needs a key: no place where one could be found.
+const AGENT_REFUSAL: &str =
+    "the document is sealed, and agents do not unseal it or seal into it. Do not look for a key or turn agent mode off: ask the user to run this step";
 
 /// The schema a sealed document names with `@schema`; sealing needs one, since the
 /// schema decides what is classified.
@@ -81,9 +104,18 @@ fn stanzas_of(directives: &[(String, String)]) -> R<Vec<Stanza>> {
         .collect()
 }
 
+/// What a step does with the data key: writes are checked harder (see [`check_pin`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// Unseal to read.
+    Read,
+    /// Seal new values under the key.
+    Write,
+}
+
 /// The data key of a document with `stanzas`, unwrapped with the user's identity.
-fn data_key(stanzas: &[Stanza], file: &Path, agent: bool) -> R<DataKey> {
-    let age = identity(agent)?;
+fn data_key(stanzas: &[Stanza], file: &Path, agent: bool, use_: Use) -> R<DataKey> {
+    let age = identity(agent).map_err(|e| format!("{}: {}", file.display(), e.0))?;
     let pass = passphrase()?;
     let mut ids: Vec<&dyn Identity> = Vec::new();
     ids.extend(age.as_ref().map(|i| i as &dyn Identity));
@@ -91,17 +123,135 @@ fn data_key(stanzas: &[Stanza], file: &Path, agent: bool) -> R<DataKey> {
     if ids.is_empty() {
         return Err(if agent {
             // No directions: they would tell an agent where a key could be found.
-            format!("{}: the document is sealed, and agents do not unseal it", file.display())
+            format!("{}: {AGENT_REFUSAL}", file.display())
         } else {
             format!(
-                "{}: the document is sealed; set {IDENTITY_ENV} to an age identity (or put one in ~/.config/nova/identities), or {PASSPHRASE_ENV} for a passphrase",
+                "{}: the document is sealed; set {IDENTITY_ENV} to an age identity (or put one in ~/.config/nova/identities, see `nvf keygen`), or {PASSPHRASE_ENV} for a passphrase",
                 file.display()
             )
         }
         .into());
     }
 
-    novafile_seal::unwrap_key(stanzas, &ids).map_err(|e| format!("{}: {e}", file.display()).into())
+    let (key, at) = novafile_seal::unwrap_key_at(stanzas, &ids).map_err(|e| match e {
+        novafile_seal::Error::NoKey => {
+            let mine = age
+                .as_ref()
+                .map(|i| i.recipients().iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+            format!(
+                "{}: none of its {} @seal line(s) is for your key{}; ask someone who can unseal it to run `nvf seal {} --recipient <your public key>`",
+                file.display(),
+                stanzas.len(),
+                mine.map(|m| format!(" ({m})")).unwrap_or_default(),
+                file.display()
+            )
+        }
+        e => format!("{}: {e}", file.display()),
+    })?;
+    if let Some(warning) = label_mismatch(&stanzas[at], age.as_ref()) {
+        if use_ == Use::Write {
+            return Err(format!("{}: {warning}", file.display()).into());
+        }
+
+        eprintln!("warning: {}: {warning}", file.display());
+    }
+
+    if !agent {
+        check_pin(file, &key, use_)?;
+    }
+
+    Ok(key)
+}
+
+/// The `@seal` line that `age` unwrapped names another recipient in its label: someone
+/// edited the header, and a rotation that trusted the labels would lock you out.
+fn label_mismatch(stanza: &Stanza, age: Option<&AgeIdentity>) -> Option<String> {
+    let age = age.filter(|_| stanza.kind == novafile_seal::AGE_KIND && !stanza.label.is_empty())?;
+    let mine: Vec<String> = age.recipients().iter().map(ToString::to_string).collect();
+    (!mine.contains(&stanza.label)).then(|| {
+        format!(
+            "the @seal line your key opens is labelled {}, but your key is {}: someone edited the header",
+            stanza.label,
+            mine.join(", ")
+        )
+    })
+}
+
+/// The file of known data keys: `<key id> <path>` lines, outside every project.
+fn pins_file() -> Option<PathBuf> {
+    novafile_schema::catalog::config_dir().map(|d| d.join("nova").join("known-keys"))
+}
+
+/// The pinned key id of `file`, and the lines of the pins file.
+fn pins(file: &Path) -> (Option<String>, Vec<String>, String) {
+    let name = file.canonicalize().unwrap_or_else(|_| file.to_path_buf()).display().to_string();
+    let lines: Vec<String> = pins_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let pinned = lines
+        .iter()
+        .find_map(|l| l.split_once(' ').filter(|(_, p)| *p == name).map(|(id, _)| id.to_owned()));
+    (pinned, lines, name)
+}
+
+/// Remembers `key` as the data key of `file`.
+fn pin(file: &Path, key: &DataKey) -> R<()> {
+    let Some(path) = pins_file() else { return Ok(()) };
+    let (_, lines, name) = pins(file);
+    let mut lines: Vec<String> = lines.into_iter().filter(|l| l.split_once(' ').is_none_or(|(_, p)| p != name)).collect();
+    lines.push(format!("{} {name}", key.id()));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+
+    write_atomic(&path, format!("{}\n", lines.join("\n")).as_bytes())
+}
+
+/// Trust on first use: the first key seen for `file` is remembered outside the
+/// project. Anyone who can write the file can replace its data key with one they hold,
+/// and would then read every value sealed into it; so a write under a key that is not
+/// the remembered one is refused until `nvf secret trust`, and a read warns.
+fn check_pin(file: &Path, key: &DataKey, use_: Use) -> R<()> {
+    match pins(file).0 {
+        None => pin(file, key),
+        Some(id) if id == key.id() => Ok(()),
+        Some(_) => {
+            let why = format!(
+                "the data key of {} is not the one you last used (a teammate rotated it, or someone replaced it to read what you seal next); check the history of its @seal lines, then run `nvf secret trust {}`",
+                file.display(),
+                file.display()
+            );
+            if use_ == Use::Write {
+                return Err(why.into());
+            }
+
+            eprintln!("warning: {why}");
+            Ok(())
+        }
+    }
+}
+
+/// `nvf secret trust`: remember the current data key of `file` after a rotation.
+pub(crate) fn trust(file: &Path, agent: bool) -> R<()> {
+    if agent {
+        return Err("agents do not decide which keys to trust; ask the user to run `nvf secret trust`".into());
+    }
+
+    let o = open(file)?;
+    let key = data_key(&o.stanzas, file, agent, Use::Read)?;
+    pin(file, &key)?;
+    eprintln!("trusted the data key {} of {}, sealed for:", key.id(), file.display());
+    print_recipients(&o.stanzas);
+    Ok(())
+}
+
+/// The recipients of `stanzas` on stderr, one per line.
+fn print_recipients(stanzas: &[Stanza]) {
+    for s in stanzas {
+        let who = if s.label.is_empty() { "(no label)" } else { &s.label };
+        eprintln!("  {} {who}", s.mechanism());
+    }
 }
 
 /// A text document opened for sealing, with the schema its `@schema` line names.
@@ -164,6 +314,8 @@ fn recipients(given: &[String], passphrase: bool, agent: bool) -> R<Vec<Box<dyn 
         }
     } else if let Some(id) = identity(agent)? {
         out.extend(id.recipients().into_iter().map(|r| Box::new(r) as Box<dyn Recipient>));
+    } else if out.is_empty() && agent {
+        return Err(AGENT_REFUSAL.into());
     } else if out.is_empty() {
         return Err(format!(
             "no recipient: pass --recipient age1…, or set {IDENTITY_ENV} (or ~/.config/nova/identities) to seal for your own key (`nvf keygen` makes one), or --passphrase with {PASSPHRASE_ENV}"
@@ -185,6 +337,18 @@ fn rewrappable(s: &Stanza) -> bool {
     s.kind == novafile_seal::AGE_KIND || s.kind == novafile_seal::ARGON2ID_KIND
 }
 
+/// Whether `nvf seal` makes a new data key, and for whom.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rotate {
+    /// Keep the key.
+    No,
+    /// A new key for the recipients given with `--recipient` (and `--passphrase`).
+    Given,
+    /// A new key for the recipients the header names: its labels, which anyone who can
+    /// write the file can edit, so they are printed.
+    Keep,
+}
+
 /// The switches of `nvf seal`.
 #[derive(Clone, Copy)]
 pub(crate) struct SealFlags {
@@ -193,7 +357,7 @@ pub(crate) struct SealFlags {
     /// Seal `@personal` values too.
     pub(crate) personal: bool,
     /// Re-encrypt under a new data key.
-    pub(crate) rotate: bool,
+    pub(crate) rotate: Rotate,
 }
 
 /// `nvf seal`: seal every classified value in place.
@@ -201,19 +365,30 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
     let SealFlags { passphrase, personal, rotate } = flags;
     let _lock = crate::lock(file)?;
     let o = open(file)?;
+    if o.stanzas.is_empty() && o.value.contains_sealed() {
+        return Err(format!("{}: {}", file.display(), novafile_seal::Error::KeyLost).into());
+    }
+
+    if rotate == Rotate::Given && given.is_empty() && !passphrase {
+        return Err(unnamed_recipients(file, &o.stanzas).into());
+    }
+
+    let personal = personal || novafile_seal::seals_personal(&o.value, &o.schema).map_err(|e| e.to_string())?;
     let clear = clear_places(&o.value, &o.schema, personal)?;
-    let (value, stanzas) = if o.stanzas.is_empty() || rotate {
+    let rotating = rotate != Rotate::No;
+    let (value, stanzas) = if o.stanzas.is_empty() || rotating {
         let clear_value = if o.stanzas.is_empty() {
             o.value.clone()
         } else {
-            let old = data_key(&o.stanzas, file, agent)?;
-            novafile_seal::unseal(&o.value, &o.schema, &old).map_err(|e| e.to_string())?
+            // A rotation trusts the key it re-encrypts from, and with --keep-recipients the labels.
+            let old = data_key(&o.stanzas, file, agent, Use::Write)?;
+            novafile_seal::unseal_allowing_clear(&o.value, &o.schema, &old).map_err(|e| e.to_string())?
         };
 
         // A rotation keeps the age recipients and the passphrase the header names, unless
         // others are given; a stanza of another kind cannot be wrapped again here, and
         // dropping it would lock its key service out.
-        if rotate && given.is_empty() && !o.stanzas.iter().all(rewrappable) {
+        if rotate == Rotate::Keep && !o.stanzas.iter().all(rewrappable) {
             return Err(format!(
                 "{}: a @seal line is not for age or a passphrase, and nvf cannot wrap a new key for it; pass the recipients with --recipient",
                 file.display()
@@ -227,32 +402,61 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
             .filter(|s| s.kind == novafile_seal::AGE_KIND)
             .map(|s| s.label.clone())
             .collect();
-        let keep_pass = rotate && given.is_empty() && o.stanzas.iter().any(|s| s.kind == novafile_seal::ARGON2ID_KIND);
-        let rs = if rotate && given.is_empty() && labels.is_empty() {
+        let keep = rotate == Rotate::Keep;
+        let keep_pass = keep && o.stanzas.iter().any(|s| s.kind == novafile_seal::ARGON2ID_KIND);
+        if keep_pass && self::passphrase()?.is_none() {
+            return Err(format!(
+                "{}: the header has a passphrase @seal line; set {PASSPHRASE_ENV} to keep it, or name the recipients with --recipient to drop it",
+                file.display()
+            )
+            .into());
+        }
+
+        let rs = if keep && labels.is_empty() {
             recipients(&[], true, agent)?
         } else {
-            recipients(if rotate && given.is_empty() { &labels } else { given }, passphrase || keep_pass, agent)?
+            recipients(if keep { &labels } else { given }, passphrase || keep_pass, agent)?
         };
         let key = DataKey::generate();
-        let personal = personal || novafile_seal::seals_personal(&o.value, &o.schema).map_err(|e| e.to_string())?;
         let v = novafile_seal::seal(&clear_value, &o.schema, &key, personal).map_err(|e| e.to_string())?;
-        (v, wrap(&key, &rs)?)
+        let stanzas = wrap(&key, &rs)?;
+        // The new key is ours: remember it, so later writes pass.
+        pin(file, &key)?;
+        if rotating {
+            report_rotation(file, &key, &o.stanzas, &stanzas);
+        }
+
+        (v, stanzas)
     } else {
-        let key = data_key(&o.stanzas, file, agent)?;
+        let key = data_key(&o.stanzas, file, agent, Use::Write)?;
         let v = novafile_seal::seal(&o.value, &o.schema, &key, personal).map_err(|e| e.to_string())?;
         let mut stanzas = o.stanzas.clone();
         let new_pass = passphrase && !stanzas.iter().any(|s| s.kind == novafile_seal::ARGON2ID_KIND);
-        if !given.is_empty() {
-            stanzas.extend(wrap(&key, &recipients(given, new_pass, agent)?)?);
+        let labels: Vec<&str> = stanzas.iter().map(|s| s.label.as_str()).collect();
+        let mut fresh: Vec<String> = given.iter().filter(|r| !labels.contains(&r.as_str())).cloned().collect();
+        fresh.dedup();
+        if !fresh.is_empty() {
+            stanzas.extend(wrap(&key, &recipients(&fresh, new_pass, agent)?)?);
         } else if new_pass {
             let pass = self::passphrase()?.ok_or(format!("--passphrase needs {PASSPHRASE_ENV}"))?;
             stanzas.extend(wrap(&key, &[Box::new(pass) as Box<dyn Recipient>])?);
+        }
+
+        if stanzas.len() > o.stanzas.len() {
+            eprintln!("{} is now sealed for:", file.display());
+            print_recipients(&stanzas);
         }
 
         (v, stanzas)
     };
 
     write_atomic(file, render(&o.src, &value, &stanzas, file)?.as_bytes())?;
+    if stanzas.len() == 1 && o.stanzas.len() <= 1 && !rotating {
+        eprintln!(
+            "note: only one key opens {}; add a second recipient (a teammate, or an offline backup key) with --recipient, or losing that key loses the values",
+            file.display()
+        );
+    }
     if !clear.is_empty() {
         eprintln!(
             "sealed {} value(s): {}\nwarning: their clear values remain in version control history and backups; rotate those secrets",
@@ -262,6 +466,39 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
     }
 
     Ok(())
+}
+
+/// The error of `--rotate` without recipients: the header's, to pass on deliberately.
+fn unnamed_recipients(file: &Path, stanzas: &[Stanza]) -> String {
+    let mut names: Vec<String> = stanzas.iter().map(|s| format!("{} {}", s.mechanism(), s.label)).collect();
+    names.dedup();
+    format!(
+        "{}: --rotate needs the recipients of the new key. Pass each with --recipient (and --passphrase to keep a passphrase), or --keep-recipients for those the header names, which anyone who can write the file can edit:\n  {}",
+        file.display(),
+        names.join("\n  ")
+    )
+}
+
+/// Tells who could open the document before and after a rotation.
+fn report_rotation(file: &Path, key: &DataKey, before: &[Stanza], after: &[Stanza]) {
+    eprintln!("new data key {} of {}; before, sealed for:", key.id(), file.display());
+    print_recipients(before);
+    eprintln!("now sealed for:");
+    print_recipients(after);
+    // A passphrase line gets a new salt, so it counts by kind.
+    let who = |s: &Stanza| {
+        if s.kind == novafile_seal::ARGON2ID_KIND {
+            s.kind.clone()
+        } else {
+            format!("{} {}", s.mechanism(), s.label)
+        }
+    };
+    let now: Vec<String> = after.iter().map(who).collect();
+    if before.iter().any(|s| !now.contains(&who(s))) {
+        eprintln!("warning: removed recipients saw these values; rotate the secrets themselves");
+    }
+
+    eprintln!("note: branches that seal values under the old key must be merged first, or their values sealed again");
 }
 
 /// `nvf keygen`: write a new age identity and print its recipient. Refused for agents,
@@ -286,7 +523,20 @@ pub(crate) fn keygen(output: Option<&Path>, agent: bool) -> R<()> {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
 
-        crate::write_new_private(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::write_new_private(&path, text.as_bytes()).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                let public = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| AgeIdentity::parse(&t).ok())
+                    .map(|i| i.recipients().iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+                return match public {
+                    Some(p) => format!("{} exists; its public key is {p} (use -o FILE for another identity)", path.display()),
+                    None => format!("{} exists (use -o FILE for another identity)", path.display()),
+                };
+            }
+
+            format!("{}: {e}", path.display())
+        })?;
         eprintln!("wrote {}", path.display());
     }
 
@@ -297,15 +547,26 @@ pub(crate) fn keygen(output: Option<&Path>, agent: bool) -> R<()> {
 
 /// `nvf unseal`: print the document with every value in clear, never in place.
 pub(crate) fn unseal(file: &Path, output: Option<&Path>, agent: bool) -> R<()> {
-    if output.is_some_and(|o| same_file(o, file)) {
-        return Err("nvf unseal never writes the clear document over the sealed one; choose another -o path outside the project".into());
+    if let Some(out) = output.filter(|o| *o != Path::new("-")) {
+        let dir = out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if same_file(out, file) || inside_project(dir, file) {
+            return Err(format!(
+                "{}: nvf unseal does not write clear values into the project, where they could be read or committed; choose a path outside it, or stdout",
+                out.display()
+            )
+            .into());
+        }
     }
 
     let o = open(file)?;
-    let key = data_key(&o.stanzas, file, agent)?;
-    let clear = novafile_seal::unseal(&o.value, &o.schema, &key).map_err(|e| e.to_string())?;
+    let key = data_key(&o.stanzas, file, agent, Use::Read)?;
+    let clear = novafile_seal::unseal(&o.value, &o.schema, &key).map_err(|e| format!("{}: {e}", file.display()))?;
     let text = render(&o.src, &clear, &[], file)?;
-    crate::out(text.as_bytes(), output)
+    match output.filter(|o| *o != Path::new("-")) {
+        // Readable by you only, and never over another file.
+        Some(out) => crate::write_new_private(out, text.as_bytes()).map_err(|e| format!("{}: {e}", out.display()).into()),
+        None => crate::out(text.as_bytes(), None),
+    }
 }
 
 /// Whether `a` and `b` name the same file.
@@ -318,13 +579,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The key of `o`, or a new key wrapped for the identity's recipients if `o` is not sealed yet.
 fn key_or_new(o: &Opened, file: &Path, agent: bool) -> R<(DataKey, Vec<Stanza>)> {
-    if o.stanzas.is_empty() {
-        let key = DataKey::generate();
-        let st = wrap(&key, &recipients(&[], false, agent)?)?;
-        Ok((key, st))
-    } else {
-        Ok((data_key(&o.stanzas, file, agent)?, o.stanzas.clone()))
+    if !o.stanzas.is_empty() {
+        return Ok((data_key(&o.stanzas, file, agent, Use::Write)?, o.stanzas.clone()));
     }
+
+    if o.value.contains_sealed() {
+        return Err(format!("{}: {}", file.display(), novafile_seal::Error::KeyLost).into());
+    }
+
+    let key = DataKey::generate();
+    let st = wrap(&key, &recipients(&[], false, agent)?)?;
+    pin(file, &key)?;
+    Ok((key, st))
 }
 
 /// `clear` (the edited clear document) sealed again, keeping the ciphertexts of unchanged values.
@@ -369,13 +635,13 @@ pub(crate) fn edit(file: &Path, agent: bool) -> R<()> {
     }
 
     if agent {
-        return Err("nvf edit opens an editor on clear values; agents use `nvf secret set` instead".into());
+        return Err(format!("nvf edit opens an editor on clear values; {AGENT_REFUSAL}").into());
     }
 
     let _lock = crate::lock(file)?;
     let o = open(file)?;
     let (key, stanzas) = key_or_new(&o, file, agent)?;
-    let clear = novafile_seal::unseal(&o.value, &o.schema, &key).map_err(|e| e.to_string())?;
+    let clear = o.doc.clear(&o.schema, &key).map_err(|e| e.to_string())?;
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     if inside_project(&dir, file) {
         return Err(format!(
@@ -385,12 +651,19 @@ pub(crate) fn edit(file: &Path, agent: bool) -> R<()> {
         .into());
     }
 
-    let tmp = dir.join(format!(
-        "nvf-edit-{}-{}.nova",
-        std::process::id(),
-        file.file_stem().and_then(|s| s.to_str()).unwrap_or("doc")
-    ));
-    crate::write_new_private(&tmp, render(&o.src, &clear, &[], file)?.as_bytes()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // A fresh directory only you can enter, removed whole afterwards with the editor's
+    // swap and backup files. shortcut: a killed nvf leaves it behind; sweep stale
+    // nvf-edit-* directories at startup if that shows up.
+    let private = dir.join(format!("nvf-edit-{}-{}", std::process::id(), &DataKey::generate().id()[2..]));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&private).map_err(|e| format!("{}: {e}", private.display()))?;
+    let tmp = private.join(format!("{}.nova", file.file_stem().and_then(|s| s.to_str()).unwrap_or("doc")));
+    if let Err(e) = crate::write_new_private(&tmp, render(&o.src, &clear, &[], file)?.as_bytes()) {
+        let _ = std::fs::remove_dir_all(&private);
+        return Err(format!("{}: {e}", tmp.display()).into());
+    }
     let result = (|| -> R<()> {
         let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
         let status = std::process::Command::new("sh")
@@ -405,16 +678,17 @@ pub(crate) fn edit(file: &Path, agent: bool) -> R<()> {
         }
 
         let edited_src = read_text(&tmp)?;
+        let unchanged = |e: String| format!("{e}\n{} is unchanged; your edits were discarded", file.display());
         let edited = novafile_text::parse_document(&edited_src)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| unchanged(e.to_string()))?
             .value()
-            .map_err(|e| e.to_string())?;
-        o.schema.validate(&edited).map_err(|i| crate::issues(&i))?;
+            .map_err(|e| unchanged(e.to_string()))?;
+        o.schema.validate(&edited).map_err(|i| unchanged(crate::issues(&i)))?;
         // Comments and layout come from the edited text, the `@seal` lines from the file.
         let v = resealed(&o, &edited, &key)?;
         write_atomic(file, render(&edited_src, &v, &stanzas, file)?.as_bytes())
     })();
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_dir_all(&private);
     result
 }
 
@@ -430,8 +704,7 @@ fn inside_project(dir: &Path, file: &Path) -> bool {
     dir.starts_with(root)
 }
 
-/// `l` with its sealed values in clear, for `--reveal`; `l` itself, with a warning, if
-/// there is no key to unseal with.
+/// `l` with its sealed values in clear, for `--reveal`; an error if there is no key.
 pub(crate) fn revealed(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: bool) -> R<Option<Loaded>> {
     if !l.value.contains_sealed() {
         return Ok(None);
@@ -446,15 +719,9 @@ pub(crate) fn revealed(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: 
     };
 
     let stanzas = stanzas_of(&l.directives)?;
-    let key = match data_key(&stanzas, file, agent) {
-        Ok(k) => k,
-        Err(e) if agent => return Err(e),
-        Err(e) => {
-            eprintln!("warning: sealed values stay sealed: {}", e.0);
-            return Ok(None);
-        }
-    };
-
+    // --reveal asked for clear values: without a key it fails, rather than hand on
+    // ciphertext where a script expects the secret.
+    let key = data_key(&stanzas, file, agent, Use::Read)?;
     let value = novafile_seal::unseal(&l.value, s, &key).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(Some(Loaded {
         directives: l.directives.iter().filter(|(n, _)| n != novafile_seal::SEAL_DIRECTIVE).cloned().collect(),
@@ -478,7 +745,7 @@ pub(crate) fn seal_patched(src: &str, previous: &Value, patched: &Value, file: &
         return Ok(None);
     }
 
-    let key = data_key(&stanzas, file, agent)?;
+    let key = data_key(&stanzas, file, agent, Use::Write)?;
     let v = novafile_seal::reseal(previous, patched, &schema, &key, personal).map_err(|e| e.to_string())?;
     Ok(Some(render(src, &v, &stanzas, file)?))
 }

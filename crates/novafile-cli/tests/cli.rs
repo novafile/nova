@@ -776,8 +776,9 @@ fn sealed_documents_hide_secrets_from_grep() {
     let o = nvf_with_key(&d, &["get", "doc.nova", "services[id=api].pin", "--reveal", "--bare"], "");
     assert_eq!(stdout(&o).trim(), "1234", "{o:?}");
     assert_eq!(ok(&d, &["get", "doc.nova", "services[id=api].db_url", "--bare"]).trim(), "@redacted");
+    // --reveal without a key fails instead of handing on ciphertext as the secret.
     let o = nvf(&d, &["get", "doc.nova", "services[id=api].db_url", "--reveal", "--bare"], "");
-    assert!(stdout(&o).contains("@sealed(") && stderr(&o).contains("stay sealed"), "{o:?}");
+    assert!(!o.status.success() && !stdout(&o).contains("@sealed("), "{o:?}");
 
     // Unsealing prints, and refuses to overwrite the sealed file.
     let o = nvf_with_key(&d, &["unseal", "doc.nova"], "");
@@ -954,8 +955,120 @@ fn passphrase_seals_without_an_identity() {
 
     assert!(with("pw", &["unseal", "doc.nova"]).status.success());
     assert!(!with("other", &["unseal", "doc.nova"]).status.success());
-    assert!(with("pw", &["seal", "--rotate", "doc.nova"]).status.success());
+    assert!(
+        !with("pw", &["seal", "--rotate", "doc.nova"]).status.success(),
+        "rotated without naming recipients"
+    );
+    assert!(with("pw", &["seal", "--rotate", "--keep-recipients", "doc.nova"]).status.success());
     let rotated = std::fs::read_to_string(d.join("doc.nova")).unwrap();
     assert!(rotated.contains("@seal argon2id(") && rotated != sealed);
     assert!(with("pw", &["unseal", "doc.nova"]).status.success());
+}
+
+/// `NOVA_IDENTITY` may hold an identity file's text; a value that is no key and no
+/// file is never repeated, and a public key is named as the mistake it is.
+#[test]
+fn identity_values_never_show_in_errors() {
+    let d = classified("identity-env");
+    let text = format!("# public key: age1example\n{}\n", test_identity());
+    assert!(run(command(&d).env("NOVA_IDENTITY", &text).args(["seal", "doc.nova"]), "").status.success());
+    let o = run(command(&d).env("NOVA_IDENTITY", &text).args(["unseal", "doc.nova"]), "");
+    assert!(o.status.success(), "{o:?}");
+
+    let o = run(command(&d).env("NOVA_IDENTITY", "s3cr3t-not-a-path").args(["unseal", "doc.nova"]), "");
+    assert!(!o.status.success() && !stderr(&o).contains("s3cr3t"), "{o:?}");
+    let o = run(command(&d).env("NOVA_IDENTITY", "age1qqqq").args(["unseal", "doc.nova"]), "");
+    assert!(stderr(&o).contains("public key"), "{o:?}");
+}
+
+/// Someone who can write the file replaces its data key with one they hold, or edits
+/// the label of your `@seal` line: your next write is refused, until you trust the key.
+#[test]
+fn replaced_keys_are_not_written_under() {
+    let d = classified("key-swap");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    assert!(nvf_with_key(&d, &["unseal", "doc.nova"], "").status.success());
+    let mine = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    let label = mine
+        .lines()
+        .find(|l| l.starts_with("@seal age "))
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // The forger seals a copy for you and for themselves, under a key they hold.
+    let forged = d.join("forged");
+    std::fs::create_dir_all(&forged).unwrap();
+    std::fs::write(forged.join("doc.nova"), DOC).unwrap();
+    std::fs::copy(d.join("nova-catalog.nova"), forged.join("nova-catalog.nova")).unwrap();
+    std::fs::create_dir_all(forged.join("schemas")).unwrap();
+    std::fs::copy(d.join("schemas/ops.novs"), forged.join("schemas/ops.novs")).unwrap();
+    let o = nvf(
+        &forged,
+        &[
+            "seal",
+            "doc.nova",
+            "--recipient",
+            &label,
+            "--recipient",
+            "age1lggyhqrw2nlhcxprm67z43rta597azn8gknawjehu9d9dl0jq3yqqvfafg",
+        ],
+        "",
+    );
+    assert!(o.status.success(), "{o:?}");
+    std::fs::copy(forged.join("doc.nova"), d.join("doc.nova")).unwrap();
+
+    let set = nvf_with_key(&d, &["secret", "set", "doc.nova", "services[id=api].db_url"], "postgres://new/x");
+    assert!(!set.status.success() && stderr(&set).contains("secret trust"), "{set:?}");
+    assert!(nvf_with_key(&d, &["unseal", "doc.nova"], "").status.success(), "reads only warn");
+    assert!(nvf_with_key(&d, &["secret", "trust", "doc.nova"], "").status.success());
+    let set = nvf_with_key(&d, &["secret", "set", "doc.nova", "services[id=api].db_url"], "postgres://new/x");
+    assert!(set.status.success(), "{set:?}");
+
+    // A label of your own line, edited to another key: writes and rotations refuse.
+    std::fs::write(d.join("doc.nova"), &mine).unwrap();
+    assert!(nvf_with_key(&d, &["secret", "trust", "doc.nova"], "").status.success());
+    let edited = mine.replace(&label, "age1lggyhqrw2nlhcxprm67z43rta597azn8gknawjehu9d9dl0jq3yqqvfafg");
+    std::fs::write(d.join("doc.nova"), &edited).unwrap();
+    let o = nvf_with_key(&d, &["seal", "--rotate", "--keep-recipients", "doc.nova"], "");
+    assert!(!o.status.success() && stderr(&o).contains("edited the header"), "{o:?}");
+    assert_eq!(std::fs::read_to_string(d.join("doc.nova")).unwrap(), edited);
+}
+
+/// Readers refuse a clear secret in a sealed document; sealing it again works; a file
+/// whose `@seal` lines are gone gets no new key; `unseal -o` stays out of the project.
+#[test]
+fn sealed_documents_stay_whole() {
+    let d = classified("whole");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let sealed = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    let line = sealed.lines().find(|l| l.contains("db_url: @sealed")).unwrap();
+    std::fs::write(d.join("doc.nova"), sealed.replacen(line, "    db_url: \"postgres://attacker/x\"", 1)).unwrap();
+    let o = nvf_with_key(&d, &["unseal", "doc.nova"], "");
+    assert!(!o.status.success() && stderr(&o).contains("services[0].db_url"), "{o:?}");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    assert!(nvf_with_key(&d, &["unseal", "doc.nova"], "").status.success());
+
+    let out = scratch("whole-out").join("clear.nova");
+    assert!(!nvf_with_key(&d, &["unseal", "doc.nova", "-o", "clear.nova"], "").status.success());
+    assert!(!d.join("clear.nova").exists());
+    assert!(nvf_with_key(&d, &["unseal", "doc.nova", "-o", out.to_str().unwrap()], "").status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let stripped: String = std::fs::read_to_string(d.join("doc.nova"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("@seal "))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    std::fs::write(d.join("doc.nova"), &stripped).unwrap();
+    let o = nvf_with_key(&d, &["seal", "doc.nova"], "");
+    assert!(!o.status.success() && stderr(&o).contains("no @seal line"), "{o:?}");
+    assert_eq!(std::fs::read_to_string(d.join("doc.nova")).unwrap(), stripped);
 }
