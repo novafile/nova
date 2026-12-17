@@ -299,4 +299,4 @@ jobs:
             echo "@novafile/nova@${TAG#v} is already on npm; skipping."
             exit 0
           fi
-          npm publish --access public npm/novafile-nova-*.tgz
+          npm publish --access public ./npm/novafile-nova-*.tgz
