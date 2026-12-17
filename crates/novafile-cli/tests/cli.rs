@@ -1201,6 +1201,13 @@ fn required_recipients_are_added_and_linted() {
             .success()
     );
 
+    // Setting one secret adds it too, as editors do.
+    std::fs::copy(d.join("doc.nova"), d.join("set.nova")).unwrap();
+    let o = nvf_with_key(&d, &["secret", "set", "set.nova", "services[id=web].pin", "--typed"], "42");
+    assert!(o.status.success() && stderr(&o).contains("now sealed for"), "{o:?}");
+    let o = run(command(&d).env("NOVA_IDENTITY", &glass_key).args(["unseal", "set.nova"]), "");
+    assert!(o.status.success() && stdout(&o).contains("42"), "{o:?}");
+
     // Sealing again adds it; a rotation for another recipient keeps it.
     assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
     let lint = nvf(&d, &["lint", "doc.nova"], "");
