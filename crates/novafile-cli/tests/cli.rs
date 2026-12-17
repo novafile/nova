@@ -19,7 +19,11 @@ const KEY: &str = "0101010101010101010101010101010101010101010101010101010101010
 /// `nvf` in `dir`, isolated from the user's catalogs, cache, key and agent detection.
 fn command(dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_nvf"));
+    // A clear environment: a coding agent running the tests is not detected.
     c.current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
         .env("NOVA_AGENT", "off")
         .env("NOVA_REDACT_KEY", KEY)
         .env("XDG_CACHE_HOME", dir.join(".cache"))
@@ -1099,4 +1103,35 @@ fn reveal_fails_only_on_sealed_output() {
     std::fs::write(d.join("doc.nova"), forged).unwrap();
     let o = nvf_with_key(&d, &["get", "doc.nova", "services[id=web].db_url", "--reveal", "--bare"], "");
     assert!(!o.status.success() && !stdout(&o).contains("forged"), "{o:?}");
+}
+
+/// Agent mode turned off while a coding agent seems to run: the user's key is read only
+/// after a yes on the terminal, so without one the step is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_off_by_an_agent_asks_the_user() {
+    let d = classified("seal-agent-off");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    std::fs::create_dir_all(d.join(".config/nova")).unwrap();
+    std::fs::write(d.join(".config/nova/identities"), test_identity()).unwrap();
+    assert!(nvf(&d, &["unseal", "doc.nova"], "").status.success());
+
+    // setsid: no controlling terminal, as for an agent's shell; stdin says yes, which must not count.
+    let o = run(detached(&d).env("CLAUDECODE", "1").args(["unseal", "doc.nova"]), "y\n");
+    let err = stderr(&o);
+    assert!(!o.status.success() && err.contains("did not confirm"), "{o:?}");
+}
+
+/// [`command`] under `setsid -w`, without a controlling terminal.
+#[cfg(target_os = "linux")]
+fn detached(dir: &Path) -> Command {
+    let plain = command(dir);
+    let mut c = Command::new("setsid");
+    c.arg("-w").arg(plain.get_program()).current_dir(dir).env_clear();
+    for (k, v) in plain.get_envs() {
+        if let Some(v) = v {
+            c.env(k, v);
+        }
+    }
+    c
 }

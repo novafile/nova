@@ -7,6 +7,11 @@ use novafile_seal::{AgeIdentity, AgeRecipient, DataKey, Document, Identity, Pass
 use novafile_text::Profile;
 use novafile_value::Value;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The coding agent detected while agent mode was turned off (`--agent off`): it may be
+/// the agent that turned it off, so reading the user's key asks the user first.
+pub(crate) static AGENT_OFF_BY: OnceLock<String> = OnceLock::new();
 
 /// The environment variable naming the identity: an `AGE-SECRET-KEY-1…` key, or the
 /// path of an age identity file.
@@ -42,8 +47,12 @@ fn identity(agent: bool) -> R<Option<AgeIdentity>> {
         } else {
             let path = Path::new(v);
             // Agents use what the host gave them, not the user's own file under another name.
-            if agent && default_identity_file().is_some_and(|d| same_file(&d, path)) {
-                return Err(AGENT_REFUSAL.into());
+            if default_identity_file().is_some_and(|d| same_file(&d, path)) {
+                if agent {
+                    return Err(AGENT_REFUSAL.into());
+                }
+
+                confirm_agent_off()?;
             }
 
             std::fs::read_to_string(path).map_err(|e| format!("{IDENTITY_ENV}: cannot read the identity file it names ({})", e.kind()))?
@@ -65,9 +74,43 @@ fn identity(agent: bool) -> R<Option<AgeIdentity>> {
         return Ok(None);
     }
 
+    confirm_agent_off()?;
     AgeIdentity::parse(&read_text(&path)?)
         .map(Some)
         .map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+/// Before reading the user's own key with agent mode turned off while a coding agent
+/// seems to run: asks the user on the terminal, not stdin, so a piped "yes" does not
+/// count. This stops accidents only; an agent that wants the key can read the file.
+fn confirm_agent_off() -> R<()> {
+    use std::io::{BufRead as _, Write as _};
+
+    /// The answer, asked once per run.
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    let Some(name) = AGENT_OFF_BY.get() else {
+        return Ok(());
+    };
+
+    let allowed = *ALLOWED.get_or_init(|| {
+        // shortcut: /dev/tty only, so Windows refuses; use CONIN$/CONOUT$ there if needed.
+        let Ok(mut tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+            return false;
+        };
+        let _ = write!(
+            tty,
+            "nvf: agent mode is off, but {name} seems to run this command. Let it use your key to open sealed values? [y/N] "
+        );
+        let mut answer = String::new();
+        let _ = std::io::BufReader::new(tty).read_line(&mut answer);
+        matches!(answer.trim(), "y" | "Y" | "yes" | "Yes")
+    });
+
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!("agent mode was turned off while {name} runs, and the user did not confirm on the terminal; {AGENT_REFUSAL}").into())
+    }
 }
 
 /// The user's own identity file, `nova/identities` in the configuration directory.

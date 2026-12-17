@@ -61,7 +61,9 @@ services:
   it would read them. Rotation never trusts the header's labels silently.
 - **Agents.** In agent mode (`--agent`, or a detected coding agent) `nvf` uses only an
   identity the host put in `NOVA_IDENTITY` (or a passphrase in `NOVA_PASSPHRASE`), never
-  the user's identity file, and does not make keys. This prevents accidents; it does not
+  the user's identity file, and does not make keys. When agent mode is turned off while a
+  coding agent seems to run, `nvf` asks on the terminal before it reads your identity file,
+  and refuses without one. This prevents accidents; it does not
   stop an agent that runs as you and wants the key, which can read your files. Agents:
   leave sealed values alone and ask the user (`nvf guide`).
 

@@ -2335,7 +2335,13 @@ fn lint(files: &[PathBuf], case: Option<String>, allow: Vec<String>, fix: bool, 
 /// Is the CLI driven by a coding agent?
 fn agent_detected(mode: AgentMode) -> Option<String> {
     match mode {
-        AgentMode::Off => None,
+        AgentMode::Off => {
+            if let Some(a) = detect_coding_agent::detect() {
+                let _ = seal::AGENT_OFF_BY.set(a.name.to_string());
+            }
+
+            None
+        }
         AgentMode::On => Some("agent mode".into()),
         AgentMode::Auto => detect_coding_agent::detect().map(|a| a.name.to_string()),
     }
