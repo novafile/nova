@@ -68,6 +68,10 @@ struct Pass {
     /// Partial validation of one configuration layer (proposal 0010): every
     /// record field is optional and record rules are not checked.
     partial: bool,
+    /// Paths name list and set elements by their single `@key` field
+    /// (`[id=api]`), or as `[*]` without one, so that they survive inserts and
+    /// reorders: the associated data of sealed values (proposal 0012).
+    stable_paths: bool,
 }
 
 impl Pass {
@@ -77,6 +81,7 @@ impl Pass {
         convert: true,
         resolved_paths: true,
         partial: false,
+        stable_paths: false,
     };
     /// Validation: conversions, no defaults (spec §6.4).
     const VALIDATE: Pass = Pass {
@@ -92,6 +97,11 @@ impl Pass {
     const SOURCE: Pass = Pass {
         resolved_paths: false,
         ..Pass::VALIDATE
+    };
+    /// Classification in stable coordinates (see [`Pass::stable_paths`]).
+    const STABLE: Pass = Pass {
+        stable_paths: true,
+        ..Pass::SOURCE
     };
     /// Partial resolution of a layer: conversions, but no defaults, since a
     /// default would override the value of a lower layer when merged.
@@ -148,6 +158,17 @@ impl<'s> Ctx<'s> {
         }
 
         self.fuel -= 1;
+        // A sealed value (proposal 0012) stands for any value of a classified type;
+        // its shape is checked when it is unsealed. A union that is not classified
+        // itself gives it to its first classified member.
+        if v.as_sealed().is_some() && (self.inside.is_some() || !matches!(self.schema.deref(t).0.kind, TypeKind::Union(_))) {
+            if self.inside.is_none() {
+                self.issue(SEALED_UNCLASSIFIED);
+            }
+
+            return v;
+        }
+
         if matches!(v, Value::Null) && (t.nullable || matches!(t.kind, TypeKind::Null | TypeKind::Any)) {
             return v;
         }
@@ -220,6 +241,11 @@ impl<'s> Ctx<'s> {
             failures.push(self.issues.split_off(mark));
             self.keyed.truncate(kmark);
             self.classes.truncate(cmark);
+        }
+
+        if v.as_sealed().is_some() {
+            self.issue(SEALED_UNCLASSIFIED);
+            return v;
         }
 
         let mut msg = String::new();
@@ -513,11 +539,17 @@ impl<'s> Ctx<'s> {
     /// Resolve each element against `et`, then check `@key` uniqueness if the
     /// elements are records.
     fn elements(&mut self, items: Vec<Value>, et: &'s TypeRef) -> Vec<Value> {
+        let keys = self.schema.key_fields_of(et);
         let out: Vec<Value> = items
             .into_iter()
             .enumerate()
             .map(|(i, v)| {
-                self.path.push(index_segment(i));
+                let seg = if self.pass.stable_paths {
+                    stable_segment(&v, &keys)
+                } else {
+                    index_segment(i)
+                };
+                self.path.push(seg);
                 let r = self.check(v, et);
                 self.path.pop();
                 r
@@ -525,7 +557,6 @@ impl<'s> Ctx<'s> {
             .collect();
 
         // @key uniqueness (spec §6.2), across union members too.
-        let keys = self.schema.key_fields_of(et);
         if !keys.is_empty() {
             let mut seen = HashSet::new();
             for (i, v) in out.iter().enumerate() {
@@ -731,6 +762,9 @@ impl<'s> Ctx<'s> {
     }
 }
 
+/// The issue of a sealed value where no type is classified (proposal 0012).
+const SEALED_UNCLASSIFIED: &str = "sealed value in a position whose type is not classified";
+
 /// How deeply [`Ctx::check`] may nest: well above the 128 levels documents
 /// may nest (with a union at each), well below what overflows a 2 MiB stack.
 const MAX_CHECK_DEPTH: usize = 384;
@@ -743,6 +777,15 @@ fn nodes(v: &Value) -> usize {
         Value::Record(r) => r.iter().map(|(_, x)| nodes(x)).sum(),
         Value::Variant(_, Some(p)) => nodes(p),
         _ => 0,
+    }
+}
+
+/// The stable path segment of list or set element `v` (see [`Pass::stable_paths`]):
+/// `[k=value]` if its type has exactly one `@key` field `k` and `v` holds it, else `[*]`.
+fn stable_segment(v: &Value, keys: &[impl AsRef<str>]) -> Segment {
+    match (keys, v.as_record()) {
+        ([k], Some(r)) => r.get(k.as_ref()).map_or(Segment::All, |kv| Segment::Match(k.as_ref().to_owned(), kv.clone())),
+        _ => Segment::All,
     }
 }
 
@@ -921,5 +964,21 @@ impl Schema {
     /// As [`Schema::resolve`].
     pub fn classify_source(&self, v: &Value) -> Result<Vec<ClassMark>, Vec<Issue>> {
         self.run_root(v, Pass::SOURCE).map(|(_, classes)| classes)
+    }
+
+    /// The classified values of the stored value `v`, each with two paths: where
+    /// it is in `v` (as [`Schema::classify_source`]), and a stable path that names
+    /// list and set elements by their single `@key` field (`[id=api]`) or as `[*]`.
+    /// Stable paths survive inserts and reorders, and bind sealed values to their
+    /// place (proposal 0012). Their order is the order of the source paths.
+    ///
+    /// # Errors
+    ///
+    /// As [`Schema::resolve`].
+    pub fn classify_stable(&self, v: &Value) -> Result<Vec<(Path, Path, Class)>, Vec<Issue>> {
+        let source = self.classify_source(v)?;
+        let stable = self.run_root(v, Pass::STABLE)?.1;
+        debug_assert_eq!(source.len(), stable.len(), "both passes walk the value in the same order");
+        Ok(source.into_iter().zip(stable).map(|((p, c), (s, _))| (p, s, c)).collect())
     }
 }

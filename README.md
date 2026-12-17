@@ -128,7 +128,7 @@ Fields take `#[nova(secret)]` / `#[nova(personal)]` to classify them for redacti
 
 | Crate | Purpose |
 | --- | --- |
-| [`novafile`](crates/novafile) | Umbrella crate re-exporting the pieces below (features: `serde`, `derive`, `facet`, `formats`, `proto`, `template`, `lint`, `schemars`, `full`; `url`, `uuid`, `semver` for `NovaSchema` on those crates' types) |
+| [`novafile`](crates/novafile) | Umbrella crate re-exporting the pieces below (features: `serde`, `derive`, `facet`, `formats`, `proto`, `template`, `lint`, `schemars`, `seal`, `full`; `url`, `uuid`, `semver` for `NovaSchema` on those crates' types) |
 | [`novafile-value`](crates/novafile-value) | Value model (incl. decimals, rationals, timestamps, durations), canonical encoding, revisions |
 | [`novafile-binary`](crates/novafile-binary) | Framed binary representation, CRC-32, recovering stream reader, record streams with header and end frames |
 | [`novafile-text`](crates/novafile-text) | Text parser; human, compact and canonical writers; paths; source spans; template syntax; NOVA Lines (`.novl`) record streams; token heuristics; [miette](https://docs.rs/miette) diagnostics (feature `miette`) |
@@ -142,11 +142,12 @@ Fields take `#[nova(secret)]` / `#[nova(personal)]` to classify them for redacti
 | [`novafile-derive`](crates/novafile-derive) | `#[derive(NovaSchema)]`: NOVA schemas from Rust types, honouring `#[nova]` and `#[serde]` attributes |
 | [`novafile-schemars`](crates/novafile-schemars) | NOVA schemas from Rust types (`#[derive(JsonSchema)]`), and NOVA schema ↔ JSON Schema |
 | [`novafile-serde`](crates/novafile-serde) | Serde integration: `to_string`/`from_str`, `to_vec`/`from_slice`, `to_value`/`from_value` |
+| [`novafile-seal`](crates/novafile-seal) | Sealed values: classified values encrypted in place under a data key wrapped per recipient (age built in, other key services pluggable) |
 | [`novafile-lint`](crates/novafile-lint) | Conventions and lints with fixes (`nvf lint`, also shown by the language server) |
 | [`novafile-conformance`](crates/novafile-conformance) | Generates and runs the [conformance suite](https://github.com/novafile/spec/tree/main/conformance) (unpublished) |
 | [`novafile-umbrella-tests`](crates/novafile-umbrella-tests) | Checks that the umbrella crate works on its own, e.g. `#[derive(NovaSchema)]` through `novafile` (unpublished) |
 | [`novafile-cli`](crates/novafile-cli) | The `nvf` command |
-| [`novafile-lsp`](crates/novafile-lsp) | Language server: diagnostics with workspace schemas, outline, hover, completion, formatting |
+| [`novafile-lsp`](crates/novafile-lsp) | Language server: diagnostics with workspace schemas, outline, hover, completion, formatting, and requests that seal, unseal and reseal documents for editors |
 | [`novafile-wasm`](crates/novafile-wasm) | WebAssembly bindings, published to npm as [`@novafile/nova`](https://www.npmjs.com/package/@novafile/nova) (browsers, bundlers, Node, Bun): format, JSON conversion, queries, patches, diffs, validation, revisions, binary frames (unpublished on crates.io) |
 
 ## CLI
@@ -242,6 +243,30 @@ owner: @redacted("p:7c1e9302a4b1")
 - Filters that compare a hidden value, patches that write a placeholder back, and templates that branch on a classified value are errors. Validation and conflict messages never quote classified values.
 - `nvf render -o FILE` writes the values in clear, since rendering for deployment needs them; output to stdout is redacted.
 - If a document's `@schema` cannot be found or the document does not validate, nothing can be classified. In agent mode the commands then refuse, unless you pass `--reveal` or `--no-schema`; otherwise they warn and show the values.
+
+### Sealed values
+
+Redaction only covers what `nvf` prints; `grep` and `cat` read the file. Sealing stores each `@secret` value encrypted in place, so the file holds no secret in clear ([proposal 0012](https://github.com/novafile/spec/blob/main/proposals/0012-sealed-values.md)). The schema decides what is sealed, comments and other values stay as they are, and a sealed `u16` comes back as an int:
+
+```
+$ nvf keygen                             # ~/.config/nova/identities (0600); prints the age1… public key
+$ nvf seal ops.nova                      # or --recipient age1… for each person or machine
+$ head -4 ops.nova
+@schema acme.example/ops@1.0.0
+@seal age YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBw… age1jysc4hy9723wlcccnq4ytk4snh98kd6jcytf6cag29magmuj2q8sk3qrys
+
+services:
+$ printf %s "$NEW_URL" | nvf secret set ops.nova 'services[id=api].db_url'
+$ nvf get ops.nova 'services[id=api].db_url' --reveal -r
+```
+
+- The data key is wrapped per recipient in `@seal` lines; values use XChaCha20-Poly1305, bound to their place (`services[id=api].db_url`), so a ciphertext moved to another field does not decrypt.
+- The identity comes from `NOVA_IDENTITY` (a key or a file) or `~/.config/nova/identities`. In agent mode only `NOVA_IDENTITY` counts, so an agent cannot unseal with a key it finds on disk.
+- Without an age key, `NOVA_PASSPHRASE=… nvf seal --passphrase ops.nova` wraps the data key under a passphrase (Argon2id; cost and salt are in the `@seal argon2id(…)` line and cannot be lowered there). `NOVA_PASSPHRASE` then unseals.
+- `nvf edit` edits the clear document from a private temporary file, `nvf unseal` prints it, and `nvf patch` seals what it writes. Unchanged values keep their ciphertexts, so diffs stay small. `nvf lint` flags secrets still in clear (`classified-in-clear`).
+- Applications: `novafile_serde::from_str_with_schema_unseal(&text, &schema, &[&identity])` (feature `seal`; also in `novafile-facet`), or in JavaScript `unsealWithKey(src, schema, ageUnwrap(src, identity))`. Other key services plug in as `Identity` implementations, or JavaScript unwraps the key itself.
+- [`examples/sealed`](examples/sealed) walks through sealing and unsealing with the CLI, in Rust, in JavaScript and in VS Code (`sh examples/sealed/demo.sh` runs the CLI round trip with a throwaway key).
+- Editors: the language server answers `nova/seal`, `nova/unseal`, `nova/reseal`, `nova/setSecret`, `nova/reveal` and `nova/classified` requests (the client passes the identity), hovers show a sealed value's type, and `classified-in-clear` appears as a diagnostic. The VS Code extension builds its sealing commands on them.
 
 ## Conventions and `nvf lint`
 

@@ -18,6 +18,7 @@
 //! | `unpinned-fetch` | a catalog with `remote` entries whose fetched versions (in the user cache) it does not pin | hint | — |
 //! | `partial-ids` | records where only some fields have `@id` (an enum where only some variants have `@id` is a schema error) | warning | — |
 //! | `classified-default` | a default on a field whose type is `@personal` or `@secret`: the value is in the schema | error | — |
+//! | `classified-in-clear` | a `@secret` value stored in clear in a document (needs its schema): anyone who reads the file sees it | warning | — |
 //! | `classified-hint` | fields named `password`, `secret`, `token`, `api_key` or `private_key` without a class | warning | — |
 //! | `std-hint` | `string` fields named `uuid`, `…_uuid`, `email`, `url`, `uri` or `phone` whose type is not from `novafile.dev/std` (off by default) | hint | — |
 //! | `std-restated` | a local alias that is the same as a `novafile.dev/std` type | hint | — |
@@ -225,6 +226,49 @@ pub fn lint_document(src: &str, config: &Config) -> Result<Vec<Finding>, novafil
     keys(&spans, &config, has_schema, &mut out);
     scalars(src, &spans, &value, &config, has_schema, &mut out);
     out.append(&mut catalog_hints);
+    out.sort_by_key(|f| (f.start, f.rule));
+    Ok(out)
+}
+
+/// [`lint_document`], plus the rules that need the document's schema:
+/// `classified-in-clear` (proposal 0012).
+///
+/// # Errors
+///
+/// As [`lint_document`].
+pub fn lint_document_with_schema(src: &str, schema: &novafile_schema::Schema, config: &Config) -> Result<Vec<Finding>, novafile_text::ParseError> {
+    let mut out = lint_document(src, config)?;
+    let (doc, spans) = novafile_text::parse_with_spans(src)?;
+    let on = doc
+        .directive("x-lint")
+        .map_or_else(|| Ok(config.clone()), |a| config.clone().with_directive(a))
+        .is_ok_and(|c| c.on("classified-in-clear"));
+    // An invalid document has no classes; `nvf validate` reports why.
+    let marks = match doc.body.to_value().ok().map(|v| (schema.classify_source(&v), v)) {
+        Some((Ok(m), v)) if on && !doc.is_template() => (m, v),
+        _ => return Ok(out),
+    };
+
+    let (marks, value) = marks;
+    // Only secrets count, and a secret inside a personal record is a place of its own.
+    let secrets: Vec<&Path> = marks.iter().filter(|(_, c)| *c == novafile_schema::Class::Secret).map(|(p, _)| p).collect();
+    let inner = |p: &Path| secrets.iter().any(|q| q.0.len() < p.0.len() && p.0.starts_with(&q.0));
+    for path in secrets.iter().copied() {
+        if inner(path) || path.get(&value).is_ok_and(|v| v.as_sealed().is_some() || matches!(v, Value::Null)) {
+            continue;
+        }
+
+        let (a, b) = spans.closest(path).map_or((0, 0), |s| (s.value_start(src).min(s.end), s.end));
+        out.push(Finding {
+            rule: "classified-in-clear",
+            level: Level::Warning,
+            message: format!("{path} is @secret but stored in clear; anyone who can read the file sees it. Seal it with `nvf seal`"),
+            start: a,
+            end: b,
+            fix: None,
+        });
+    }
+
     out.sort_by_key(|f| (f.start, f.rule));
     Ok(out)
 }

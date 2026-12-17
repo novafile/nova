@@ -13,6 +13,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod seal;
+
 /// Command-line arguments of `nvf`.
 #[derive(Parser)]
 #[command(
@@ -260,6 +262,62 @@ enum Cmd {
         #[arg(short, long)]
         write: bool,
     },
+    /// Seal every `@secret` value of a NOVA text document in place (proposal 0012).
+    ///
+    /// Each value is encrypted under the document's data key, which `@seal` lines hold
+    /// wrapped for each age recipient. The document needs a `@schema`: the schema decides
+    /// what is classified. Unseal with `--reveal` or `nvf unseal`, using the identity in
+    /// `NOVA_IDENTITY` (a key, or an identity file) or `~/.config/nova/identities`.
+    Seal {
+        /// Document to seal.
+        file: PathBuf,
+        /// age recipient (`age1…`) to seal for (repeatable). Without it: the identity's own
+        /// recipient for a new document; added to the existing ones otherwise.
+        #[arg(long)]
+        recipient: Vec<String>,
+        /// Wrap the data key under the passphrase in `NOVA_PASSPHRASE` too (Argon2id), for
+        /// machines and people without an age identity.
+        #[arg(long)]
+        passphrase: bool,
+        /// Seal `@personal` values too.
+        #[arg(long)]
+        personal: bool,
+        /// Re-encrypt every value under a new data key (for the header's age recipients,
+        /// or those given), for example after removing a recipient.
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Make an age identity for sealed values and print its public key (the recipient).
+    ///
+    /// Writes `~/.config/nova/identities` (mode 0600) unless `-o` names another file;
+    /// never overwrites one.
+    Keygen {
+        /// Identity file to write; `-` prints the identity to stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Print a sealed document with its values in clear. Never writes in place.
+    Unseal {
+        /// Sealed document.
+        file: PathBuf,
+        /// Output file (default: stdout). Keep it outside the project.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Edit a sealed document's clear values in `$EDITOR`, then seal it again.
+    ///
+    /// The clear copy is a private temporary file in `$XDG_RUNTIME_DIR`, removed afterwards.
+    /// Only changed values get new ciphertexts.
+    Edit {
+        /// Sealed document.
+        file: PathBuf,
+    },
+    /// Set classified values without writing them to a file in clear.
+    Secret {
+        /// Secret subcommand to run.
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
     /// Print a conditional patch that turns A into B.
     ///
     /// A change to a classified value prints as `= path: @redacted`; the output is then a report,
@@ -412,6 +470,21 @@ enum SchemaCmd {
         /// `SemVer` version (default 0.1.0).
         #[arg(long)]
         version: Option<String>,
+    },
+}
+
+/// `nvf secret` subcommands.
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Set the classified value at PATH from stdin and seal it (`printf %s "$TOKEN" | nvf secret set app.nova api.token`).
+    Set {
+        /// Document to change.
+        file: PathBuf,
+        /// Path of the value, e.g. `services[id=api].db_url`.
+        path: String,
+        /// Read stdin as a NOVA flow value (`4711`, `{user: a, password: b}`) instead of a string.
+        #[arg(long)]
+        typed: bool,
     },
 }
 
@@ -876,6 +949,16 @@ fn render_as(l: &Loaded, f: Format, strict: bool) -> R<Vec<u8>> {
 fn render_with(l: &Loaded, f: Format, strict: bool, schema: Option<&Schema>) -> R<Vec<u8>> {
     let directives: Vec<(&str, &str)> = l.directives.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let text = |p| document_to_text(&directives, &l.value, p).into_bytes();
+    // Only NOVA text carries the `@seal` lines that hold the data key (proposal 0012).
+    if !matches!(f, Format::Nova | Format::Compact | Format::Canonical) && l.value.contains_sealed() {
+        let what = "sealed values are written without their @seal lines, so the output cannot be unsealed";
+        if strict {
+            return Err(what.into());
+        }
+
+        eprintln!("warning: {what}");
+    }
+
     Ok(match f {
         Format::Nova => text(Profile::Human),
         Format::Compact => text(Profile::Compact),
@@ -1100,6 +1183,19 @@ impl View {
 /// quietly send values to an agent; `--no-schema` continues there, and `--reveal` needs no schema.
 /// Outside agent mode this prints a warning and shows the values.
 fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, agent: bool) -> R<View> {
+    // Revealing opens sealed values (proposal 0012), if there is a key for them.
+    let opened;
+    let l = match (reveal, l.value.contains_sealed()) {
+        (Reveal::Redact, _) | (_, false) => l,
+        _ => match seal::revealed(l, file, schema, agent)? {
+            Some(o) => {
+                opened = o;
+                &opened
+            }
+            None => l,
+        },
+    };
+
     if *reveal == Reveal::All {
         return Ok(View::plain(l));
     }
@@ -1757,7 +1853,16 @@ fn run(cli: Cli) -> R<ExitCode> {
             let (bytes, applied) = if let Some(src) = text {
                 // Document-preserving: minimal edits to the source text.
                 let r = novafile_patch::apply_to_source(src, &p, &validate).map_err(|e| patch_error(&e.hiding(&p, &hide), &patch, &patch_src))?;
-                (r.text.into_bytes(), r.applied)
+                // In a sealed document, a classified value the patch wrote is sealed before it is stored (proposal 0012).
+                match seal::seal_patched(&r.text, &l.value, &r.applied.value, &file, agent)? {
+                    Some(sealed) => {
+                        let mut applied = r.applied;
+                        applied.value = novafile_text::parse(&sealed).map_err(|e| e.to_string())?;
+                        applied.revision = revision(&applied.value);
+                        (sealed.into_bytes(), applied)
+                    }
+                    None => (r.text.into_bytes(), r.applied),
+                }
             } else {
                 let is_schema = file.extension().is_some_and(|e| e == "novs");
                 let meta = novafile_schema::meta_schema();
@@ -1825,6 +1930,19 @@ fn run(cli: Cli) -> R<ExitCode> {
                 eprintln!("{} -> {}", applied.base, applied.revision);
             }
         }
+        Cmd::Seal {
+            file,
+            recipient,
+            passphrase,
+            personal,
+            rotate,
+        } => seal::seal(&file, &recipient, seal::SealFlags { passphrase, personal, rotate }, agent)?,
+        Cmd::Keygen { output } => seal::keygen(output.as_deref(), agent)?,
+        Cmd::Unseal { file, output } => seal::unseal(&file, output.as_deref(), agent)?,
+        Cmd::Edit { file } => seal::edit(&file, agent)?,
+        Cmd::Secret {
+            cmd: SecretCmd::Set { file, path, typed },
+        } => seal::secret_set(&file, &path, typed, agent)?,
         Cmd::Diff { a, b, classified } => {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let (la, lb) = (load(&a)?, load(&b)?);
@@ -2039,6 +2157,15 @@ fn run(cli: Cli) -> R<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The name of a lint level in output: `error`, `warning` or `hint`.
+fn level_name(level: novafile_lint::Level) -> &'static str {
+    match level {
+        novafile_lint::Level::Error => "error",
+        novafile_lint::Level::Warning => "warning",
+        novafile_lint::Level::Hint => "hint",
+    }
+}
+
 /// Runs `nvf lint` over files and prints findings; exits 1 if any warning or error remains.
 fn lint(files: &[PathBuf], case: Option<String>, allow: Vec<String>, fix: bool, format: &str) -> R<ExitCode> {
     let mut config = novafile_lint::Config::default();
@@ -2074,7 +2201,16 @@ fn lint(files: &[PathBuf], case: Option<String>, allow: Vec<String>, fix: bool, 
                 let schema = schema_from_text(file, src)?;
                 Ok(novafile_lint::lint_parsed_schema(src, &schema, &config).map_err(|e| format!("{}: {e}", file.display()))?)
             } else {
-                Ok(novafile_lint::lint_document(src, &config).map_err(|e| e.to_diagnostic(&name_of(file), src))?)
+                // With its schema, the document is also checked for secrets in clear (proposal 0012).
+                let schema = parse_document(src)
+                    .ok()
+                    .and_then(|d| d.directive("schema").map(str::to_owned))
+                    .and_then(|r| lookup(&r, &[], start_of(file), false).ok());
+                Ok(match schema {
+                    Some((s, _)) => novafile_lint::lint_document_with_schema(src, &s, &config),
+                    None => novafile_lint::lint_document(src, &config),
+                }
+                .map_err(|e| e.to_diagnostic(&name_of(file), src))?)
             }
         };
 
@@ -2093,6 +2229,8 @@ fn lint(files: &[PathBuf], case: Option<String>, allow: Vec<String>, fix: bool, 
         }
 
         failures += findings.iter().filter(|f| f.level >= novafile_lint::Level::Warning).count();
+        // Source snippets would print secrets that sit in clear, the finding's own or a neighbour's.
+        let plain = findings.iter().any(|f| f.rule == "classified-in-clear");
         for f in &findings {
             if format == "json" {
                 let (line, col) = novafile_text::spans::line_col_utf16(&src, f.start);
@@ -2100,17 +2238,7 @@ fn lint(files: &[PathBuf], case: Option<String>, allow: Vec<String>, fix: bool, 
                 for (k, v) in [
                     ("file", Value::String(file.display().to_string())),
                     ("rule", Value::String(f.rule.into())),
-                    (
-                        "level",
-                        Value::String(
-                            match f.level {
-                                novafile_lint::Level::Error => "error",
-                                novafile_lint::Level::Warning => "warning",
-                                novafile_lint::Level::Hint => "hint",
-                            }
-                            .into(),
-                        ),
-                    ),
+                    ("level", Value::String(level_name(f.level).into())),
                     ("message", Value::String(f.message.clone())),
                     ("line", Value::Int(i128::from(line) + 1)),
                     ("col", Value::Int(i128::from(col) + 1)),
@@ -2120,6 +2248,17 @@ fn lint(files: &[PathBuf], case: Option<String>, allow: Vec<String>, fix: bool, 
                 }
 
                 println!("{}", novafile_json::to_json_string(&Value::Record(rec), false).0);
+            } else if plain {
+                let (line, col) = novafile_text::spans::line_col_utf16(&src, f.start);
+                eprintln!(
+                    "{}:{}:{}: {} [{}] {}",
+                    file.display(),
+                    line + 1,
+                    col + 1,
+                    level_name(f.level),
+                    f.rule,
+                    f.message
+                );
             } else {
                 let mut d = SourceDiagnostic::new("nova::lint", format!("[{}] {}", f.rule, f.message), &name_of(file), &src).with_label(
                     f.start,

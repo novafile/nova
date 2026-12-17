@@ -22,6 +22,7 @@ novafile-text.workspace = true
 novafile-schema.workspace = true
 novafile-patch.workspace = true
 novafile-lint.workspace = true
+novafile-seal = { workspace = true, features = ["age"] }
 lsp-server.workspace = true
 lsp-types.workspace = true
 serde_json.workspace = true

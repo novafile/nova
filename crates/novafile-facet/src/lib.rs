@@ -175,6 +175,38 @@ pub fn from_str_with_schema_partial<T: Facet<'static>>(s: &str, schema: &novafil
     from_value(resolved(s, schema, novafile_schema::Schema::resolve_partial)?)
 }
 
+/// Deserialize a sealed document (proposal 0012): unwrap its data key from its
+/// `@seal` lines with the first of `identities` that can, decrypt its sealed values,
+/// then resolve against `schema` as [`from_str_with_schema`] does. A document
+/// without sealed values needs no identity.
+///
+/// ```ignore
+/// let id = novafile_seal::AgeIdentity::parse(&std::env::var("NOVA_IDENTITY")?)?;
+/// let config: Config = from_str_with_schema_unseal(&text, &schema, &[&id])?;
+/// ```
+///
+/// # Errors
+///
+/// As [`from_str_with_schema`], and if no identity unwraps the key or a sealed
+/// value does not decrypt.
+#[cfg(feature = "seal")]
+pub fn from_str_with_schema_unseal<T: Facet<'static>>(
+    s: &str,
+    schema: &novafile_schema::Schema,
+    identities: &[&dyn novafile_seal::Identity],
+) -> Result<T, Error> {
+    from_value(resolved_with(s, schema, novafile_schema::Schema::resolve, |doc, v| {
+        if !v.contains_sealed() {
+            return Ok(v);
+        }
+
+        let opened = novafile_seal::stanzas(&doc.directives)
+            .and_then(|st| novafile_seal::unwrap_key(&st, identities))
+            .and_then(|key| novafile_seal::unseal(&v, schema, &key));
+        opened.map_err(|e| Error::new(e.to_string()))
+    })?)
+}
+
 /// Parse `s`, check its `@schema` reference against `schema`, and resolve its
 /// value with `resolve`, for [`from_str_with_schema`] and [`from_str_with_schema_partial`].
 ///
@@ -183,6 +215,21 @@ pub fn from_str_with_schema_partial<T: Facet<'static>>(s: &str, schema: &novafil
 /// Fails if `s` is not valid NOVA text, its `@schema` reference does not match
 /// `schema`, or `resolve` reports issues (joined into one message).
 fn resolved(s: &str, schema: &novafile_schema::Schema, resolve: ResolveFn) -> Result<novafile_value::Value, Error> {
+    resolved_with(s, schema, resolve, |_, v| Ok(v))
+}
+
+/// [`resolved`], with `open` applied to the stored value before resolution: the
+/// place where sealed values are decrypted.
+///
+/// # Errors
+///
+/// As [`resolved`], and whatever `open` returns.
+fn resolved_with(
+    s: &str,
+    schema: &novafile_schema::Schema,
+    resolve: ResolveFn,
+    open: impl FnOnce(&novafile_text::Document, novafile_value::Value) -> Result<novafile_value::Value, Error>,
+) -> Result<novafile_value::Value, Error> {
     let doc = novafile_text::parse_document(s).map_err(|e| Error::new(e.with_source(s)))?;
     if let Some(r) = doc.directive("schema")
         && schema.reference().is_some()
@@ -190,7 +237,7 @@ fn resolved(s: &str, schema: &novafile_schema::Schema, resolve: ResolveFn) -> Re
         schema.accepts_reference(r).map_err(Error::new)?;
     }
 
-    let v = doc.value().map_err(|e| Error::new(e.with_source(s)))?;
+    let v = open(&doc, doc.value().map_err(|e| Error::new(e.with_source(s)))?)?;
     resolve(schema, &v).map_err(|issues| Error::new(issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))
 }
 

@@ -34,8 +34,10 @@ formats = ["dep:novafile-formats", "dep:novafile-json"]
 proto = ["dep:novafile-proto"]
 template = ["dep:novafile-template"]
 lint = ["dep:novafile-lint"]
+# Sealed values (proposal 0012), with age keys; with `serde`, also `serde::from_str_with_schema_unseal`.
+seal = ["schema", "dep:novafile-seal", "novafile-seal/age", "novafile-serde?/seal"]
 schemars = ["dep:novafile-schemars"]
-full = ["serde", "binary", "patch", "schema", "revision", "derive", "facet", "formats", "proto", "template", "lint", "schemars"]
+full = ["serde", "binary", "patch", "schema", "revision", "derive", "facet", "formats", "proto", "template", "lint", "schemars", "seal"]
 
 [dependencies]
 novafile-value.workspace = true
@@ -50,6 +52,7 @@ novafile-formats = { workspace = true, optional = true }
 novafile-proto = { workspace = true, optional = true }
 novafile-template = { workspace = true, optional = true }
 novafile-lint = { workspace = true, optional = true }
+novafile-seal = { workspace = true, optional = true }
 novafile-schemars = { workspace = true, optional = true }
 
 [lints]

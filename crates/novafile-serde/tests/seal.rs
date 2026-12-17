@@ -1,0 +1,38 @@
+//! Deserializing sealed documents (proposal 0012).
+#![cfg(feature = "seal")]
+
+use novafile_seal::{AgeIdentity, DataKey, Identity, Recipient};
+
+/// The configuration of the test.
+#[derive(serde::Deserialize, Debug, PartialEq)]
+struct App {
+    /// A plain field.
+    name: String,
+    /// A typed secret: an int in clear, a `@sealed` value in the file.
+    pin: u16,
+}
+
+/// One call loads a sealed document into typed fields; a wrong identity fails.
+#[test]
+fn sealed_document_deserializes_typed() {
+    use age::secrecy::ExposeSecret as _;
+    let schema = novafile_schema::parse_schema("@schema demo.test/app@1.0.0\n@root App\nrecord App:\n  name: string\n  pin: u16 @secret\n").unwrap();
+    let id = AgeIdentity::parse(age::x25519::Identity::generate().to_string().expose_secret()).unwrap();
+    let key = DataKey::generate();
+    let st = id.recipients()[0].wrap(&key).unwrap();
+    let clear = novafile_text::parse("name: demo\npin: 4711\n").unwrap();
+    let sealed = novafile_seal::seal(&clear, &schema, &key, false).unwrap();
+    let src = novafile_seal::with_seal_lines("@schema demo.test/app@1.0.0\nname: demo\npin: 0\n", &[st]);
+    let text = novafile_text::render_preserving(&src, &sealed, novafile_text::Profile::Human).unwrap();
+    assert!(!text.contains("4711"));
+
+    let app: App = novafile_serde::from_str_with_schema_unseal(&text, &schema, &[&id as &dyn Identity]).unwrap();
+    assert_eq!(
+        app,
+        App {
+            name: "demo".into(),
+            pin: 4711
+        }
+    );
+    assert!(novafile_serde::from_str_with_schema_unseal::<App>(&text, &schema, &[]).is_err());
+}

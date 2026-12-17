@@ -551,3 +551,22 @@ fn table_cells_keep_unicode_whitespace() {
     let text = to_text(&doc, Profile::Compact);
     assert_eq!(parse(&text).unwrap(), doc, "{text}");
 }
+
+/// A sealed value (proposal 0012) and the `@seal` header round-trip through text, and
+/// `@sealed` does not open a way to forge other `@` tags.
+#[test]
+fn sealed_values_round_trip() {
+    let src = "@seal age-x25519 age1abc QUJD\nid: api\npin: @sealed(\"AQID\")\n";
+    let doc = novafile_text::parse_document(src).unwrap();
+    assert_eq!(doc.directives[0].name, "seal");
+    let v = doc.value().unwrap();
+    assert_eq!(
+        v.as_record().and_then(|r| r.get("pin")).and_then(novafile_value::Value::as_sealed),
+        Some(&[1u8, 2, 3][..])
+    );
+    let text = novafile_text::to_text(&v, novafile_text::Profile::Human);
+    assert!(text.contains("pin: @sealed(\"AQID\")"), "{text}");
+    assert_eq!(novafile_text::parse(&text).unwrap(), v);
+    assert!(novafile_text::parse("x: @sealed(\"not base64!\")").is_err());
+    assert!(novafile_text::parse("x: !\"@sealed\"(@bytes(\"AQID\"))").is_err());
+}

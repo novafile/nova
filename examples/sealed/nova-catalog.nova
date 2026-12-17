@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: CC0-1.0
+# Lets `nvf seal` find app.novs for `@schema payments@1.0.0`: sealing needs the schema.
+schemas:
+  - path: ./

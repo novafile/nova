@@ -28,12 +28,16 @@ novafile-formats.workspace = true
 novafile-proto.workspace = true
 novafile-lint.workspace = true
 novafile-schemars.workspace = true
+novafile-seal = { workspace = true, features = ["age", "passphrase"] }
 serde_json.workspace = true
 ureq.workspace = true
 clap.workspace = true
 miette = { workspace = true, features = ["fancy"] }
 detect-coding-agent.workspace = true
 getrandom = "0.4"
+
+[dev-dependencies]
+age = { version = "0.11", default-features = false }
 
 [lints]
 workspace = true

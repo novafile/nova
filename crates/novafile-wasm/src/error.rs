@@ -31,6 +31,9 @@ pub enum ErrorKind {
     Frame,
     /// An argument has a value that the function does not accept, such as an unknown profile.
     Argument,
+    /// A sealed value or data key does not open: wrong key, a changed or moved
+    /// ciphertext, or a malformed `@seal` line (proposal 0012).
+    Sealed,
 }
 
 impl ErrorKind {
@@ -47,6 +50,7 @@ impl ErrorKind {
             Self::Lossy => "lossy",
             Self::Frame => "frame",
             Self::Argument => "argument",
+            Self::Sealed => "sealed",
         }
     }
 }
@@ -122,6 +126,14 @@ impl Error {
 
         let message = join(issues.iter().map(|i| format!("{}: {}", i.path, i.message)));
         Self::with_issues(ErrorKind::Invalid, input, message, issues)
+    }
+
+    /// Maps an error of sealing or unsealing `input`.
+    pub(crate) fn seal(input: &'static str, e: novafile_seal::Error) -> Self {
+        match e {
+            novafile_seal::Error::Invalid(issues) => Self::invalid(input, &issues),
+            e => Self::new(ErrorKind::Sealed, input, e.to_string()),
+        }
     }
 
     /// Maps the losses of a strict conversion to JSON.

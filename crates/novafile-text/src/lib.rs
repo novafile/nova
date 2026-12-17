@@ -31,7 +31,7 @@ use novafile_value::Value;
 /// Directives allowed in data and template documents (spec §4.2).
 #[must_use]
 pub fn is_data_directive(name: &str) -> bool {
-    matches!(name, "nova" | "schema" | "revision" | "scope" | "envelope" | "mode" | "compat")
+    matches!(name, "nova" | "schema" | "seal" | "revision" | "scope" | "envelope" | "mode" | "compat")
 }
 
 /// Parse a data or template document.

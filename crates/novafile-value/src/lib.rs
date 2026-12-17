@@ -113,7 +113,42 @@ pub enum Value {
 /// tag. Only redacting readers create it, and writers of stored data must reject it.
 pub const REDACTED_TAG: &str = "@redacted";
 
+/// The tag of a sealed value (proposal 0012): `@sealed` with a `bytes` payload that
+/// holds a value encrypted under the document's data key. It is the one `@` tag
+/// allowed in stored data, and only with a `bytes` payload ([`Value::sealed`]).
+pub const SEALED_TAG: &str = "@sealed";
+
 impl Value {
+    /// A sealed value holding `ciphertext` (see [`SEALED_TAG`]).
+    #[must_use]
+    pub fn sealed(ciphertext: Vec<u8>) -> Value {
+        Value::Variant(SEALED_TAG.to_owned(), Some(Box::new(Value::Bytes(ciphertext))))
+    }
+
+    /// The ciphertext if this is a sealed value (see [`SEALED_TAG`]).
+    #[must_use]
+    pub fn as_sealed(&self) -> Option<&[u8]> {
+        match self {
+            Value::Variant(t, Some(p)) if t == SEALED_TAG => match &**p {
+                Value::Bytes(b) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether this value or any value inside it is sealed.
+    #[must_use]
+    pub fn contains_sealed(&self) -> bool {
+        match self {
+            Value::Variant(t, p) => t == SEALED_TAG || p.as_ref().is_some_and(|p| p.contains_sealed()),
+            Value::List(l) | Value::Set(l) | Value::Tuple(l) => l.iter().any(Value::contains_sealed),
+            Value::Map(m) => m.iter().any(|(k, v)| k.contains_sealed() || v.contains_sealed()),
+            Value::Record(r) => r.iter().any(|(_, v)| v.contains_sealed()),
+            _ => false,
+        }
+    }
+
     /// Whether this is a redaction placeholder (see [`REDACTED_TAG`]).
     #[must_use]
     pub fn is_redacted(&self) -> bool {

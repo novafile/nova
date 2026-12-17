@@ -18,18 +18,28 @@ default = ["binary", "schema"]
 binary = ["dep:novafile-binary"]
 # `from_str_with_schema`: schema resolution before deserializing.
 schema = ["dep:novafile-schema"]
+# `from_str_with_schema_unseal`: sealed documents (proposal 0012).
+seal = ["schema", "dep:novafile-seal"]
 
 [dependencies]
 novafile-value = { workspace = true, features = ["serde"] }
 novafile-text.workspace = true
 novafile-binary = { workspace = true, optional = true }
 novafile-schema = { workspace = true, optional = true }
+novafile-seal = { workspace = true, optional = true }
 serde.workspace = true
 
 [dev-dependencies]
+age = { version = "0.11", default-features = false }
+novafile-seal = { workspace = true, features = ["age"] }
+novafile-schema.workspace = true
 serde_json.workspace = true
 novafile-json.workspace = true
 proptest.workspace = true
+
+[[example]]
+name = "sealed"
+required-features = ["seal"]
 
 [lints]
 workspace = true

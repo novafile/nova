@@ -739,3 +739,223 @@ fn validate_partial_accepts_a_layer() {
     assert!(layer.contains("port: 6543") && !layer.contains("host"), "{layer}");
     assert!(!nvf(&d, &["validate", "bad.nova", "--schema", "s.novs", "--partial"], "").status.success());
 }
+
+/// A throwaway age identity for the sealing tests (proposal 0012), made for this run.
+fn test_identity() -> &'static str {
+    use age::secrecy::ExposeSecret as _;
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| age::x25519::Identity::generate().to_string().expose_secret().to_owned())
+}
+
+/// `nvf` in `dir` with [`test_identity`] as `NOVA_IDENTITY`.
+fn nvf_with_key(dir: &Path, args: &[&str], stdin: &str) -> Output {
+    run(command(dir).env("NOVA_IDENTITY", test_identity()).args(args), stdin)
+}
+
+/// Sealing leaves no secret in the file, keeps comments and clear values, and the
+/// key's holder gets the typed values back; without the key they stay hidden.
+#[test]
+fn sealed_documents_hide_secrets_from_grep() {
+    let d = classified("seal");
+    let doc = d.join("doc.nova");
+    std::fs::write(&doc, format!("# deployment\n{DOC}")).unwrap();
+    let o = nvf_with_key(&d, &["seal", "doc.nova"], "");
+    assert!(o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("remain in version control history"), "{o:?}");
+
+    let text = std::fs::read_to_string(&doc).unwrap();
+    for secret in ["postgres://u:pw@db/x", "1234", "toor", "https://example.org/"] {
+        assert!(!text.contains(secret), "{secret} leaked:\n{text}");
+    }
+
+    assert!(text.starts_with("# deployment\n@schema acme.test/ops@1.0.0\n@seal age "), "{text}");
+    assert!(text.contains("ada@example.org") && text.contains("replicas: 3"), "{text}");
+    assert!(nvf(&d, &["validate", "doc.nova"], "").status.success());
+
+    // With the key: typed clear values. Without it: redacted, and --reveal keeps them sealed.
+    let o = nvf_with_key(&d, &["get", "doc.nova", "services[id=api].pin", "--reveal", "--bare"], "");
+    assert_eq!(stdout(&o).trim(), "1234", "{o:?}");
+    assert_eq!(ok(&d, &["get", "doc.nova", "services[id=api].db_url", "--bare"]).trim(), "@redacted");
+    let o = nvf(&d, &["get", "doc.nova", "services[id=api].db_url", "--reveal", "--bare"], "");
+    assert!(stdout(&o).contains("@sealed(") && stderr(&o).contains("stay sealed"), "{o:?}");
+
+    // Unsealing prints, and refuses to overwrite the sealed file.
+    let o = nvf_with_key(&d, &["unseal", "doc.nova"], "");
+    assert!(stdout(&o).contains("postgres://u:pw@db/x") && !stdout(&o).contains("@seal"), "{o:?}");
+    assert!(!nvf_with_key(&d, &["unseal", "doc.nova", "-o", "doc.nova"], "").status.success());
+}
+
+/// `nvf secret set` takes the value from stdin and stores it sealed; only that line changes.
+#[test]
+fn secret_set_never_writes_clear_values() {
+    let d = classified("secret-set");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let before = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    let o = nvf_with_key(&d, &["secret", "set", "doc.nova", "services[id=web].db_url"], "https://rotated.example/\n");
+    assert!(o.status.success(), "{o:?}");
+    let after = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    assert!(!after.contains("rotated"), "{after}");
+    let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 1, "{before}\n---\n{after}");
+
+    let o = nvf_with_key(&d, &["get", "doc.nova", "services[id=web].db_url", "--reveal", "--bare", "-r"], "");
+    assert_eq!(stdout(&o).trim(), "https://rotated.example/", "{o:?}");
+    let o = nvf_with_key(&d, &["secret", "set", "doc.nova", "services[id=web].pin", "--typed"], "99");
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        !nvf_with_key(&d, &["secret", "set", "doc.nova", "services[id=web].replicas", "--typed"], "5")
+            .status
+            .success()
+    );
+}
+
+/// A patch that writes a classified value into a sealed document stores it sealed.
+#[test]
+fn patches_to_sealed_documents_seal_new_values() {
+    let d = classified("seal-patch");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    std::fs::write(
+        d.join("p.nova"),
+        "@patch\n= services[id=api].db_url: \"postgres://new\"\n= services[id=api].replicas: 4\n",
+    )
+    .unwrap();
+    let o = nvf_with_key(&d, &["patch", "doc.nova", "p.nova", "-w"], "");
+    assert!(o.status.success(), "{o:?}");
+    let text = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    assert!(!text.contains("postgres://new") && text.contains("replicas: 4"), "{text}");
+
+    // Without the key, the patch is refused rather than storing the value in clear.
+    std::fs::write(d.join("p.nova"), "@patch\n= services[id=web].db_url: \"https://leak/\"\n").unwrap();
+    assert!(!nvf(&d, &["patch", "doc.nova", "p.nova", "-w"], "").status.success());
+    assert!(!std::fs::read_to_string(d.join("doc.nova")).unwrap().contains("leak"));
+}
+
+/// Agents get no key from the user's identity file, only from the host's `NOVA_IDENTITY`.
+#[test]
+fn agents_unseal_only_with_a_host_identity() {
+    let d = classified("seal-agent");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    std::fs::create_dir_all(d.join(".config/nova")).unwrap();
+    std::fs::write(d.join(".config/nova/identities"), test_identity()).unwrap();
+    let human = nvf(&d, &["unseal", "doc.nova"], "");
+    assert!(human.status.success(), "{human:?}");
+    for args in [&["unseal", "doc.nova"][..], &["get", "doc.nova", "--reveal", "all"]] {
+        let agent = run(command(&d).env("NOVA_AGENT", "on").args(args), "");
+        let err = stderr(&agent);
+        // Refused, and without directions to a key.
+        assert!(!agent.status.success() && err.contains("agents do not unseal"), "{args:?}: {agent:?}");
+        assert!(!err.contains("NOVA_IDENTITY") && !err.contains("identities"), "{err}");
+    }
+}
+
+/// A rotation that would drop a `@seal` line nvf cannot wrap again is refused.
+#[test]
+fn rotation_keeps_foreign_stanzas() {
+    let d = classified("seal-rotate");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let doc = d.join("doc.nova");
+    let text = std::fs::read_to_string(&doc).unwrap();
+    let at = text.find("@seal ").unwrap();
+    std::fs::write(&doc, format!("{}@seal test-kms AAAA arn:test\n{}", &text[..at], &text[at..])).unwrap();
+    let o = nvf_with_key(&d, &["seal", "doc.nova", "--rotate"], "");
+    assert!(!o.status.success() && stderr(&o).contains("--recipient"), "{o:?}");
+    assert!(std::fs::read_to_string(&doc).unwrap().contains("test-kms"));
+}
+
+/// `nvf lint` flags secrets stored in clear, and stops once they are sealed.
+#[test]
+fn lint_flags_secrets_in_clear() {
+    let d = classified("lint-clear");
+    let o = nvf(&d, &["lint", "doc.nova"], "");
+    assert!(
+        stdout(&o).contains("classified-in-clear") || stderr(&o).contains("classified-in-clear"),
+        "{o:?}"
+    );
+    for secret in ["toor", "1234", "postgres://u:pw"] {
+        assert!(!format!("{o:?}").contains(secret), "{o:?}");
+    }
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let o = nvf(&d, &["lint", "doc.nova"], "");
+    assert!(!format!("{o:?}").contains("classified-in-clear"), "{o:?}");
+}
+
+/// `nvf edit` refuses a temporary directory inside the project, where the clear copy
+/// could be read or committed, and otherwise reseals what the editor saved.
+#[test]
+fn edit_keeps_clear_copies_out_of_the_project() {
+    let d = classified("seal-edit");
+    // Its own project root, so the system temporary directory is outside it even when
+    // that lies in another repository (the Taskfile points TMPDIR into target/).
+    std::fs::create_dir_all(d.join(".git")).unwrap();
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let before = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    let inside = d.join("tmp");
+    std::fs::create_dir_all(&inside).unwrap();
+    let edit = |tmp: &Path| {
+        let mut c = command(&d);
+        c.env("NOVA_IDENTITY", test_identity())
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("TMPDIR", tmp)
+            .env("VISUAL", "true")
+            .args(["edit", "doc.nova"]);
+        run(&mut c, "")
+    };
+
+    let o = edit(&inside);
+    assert!(!o.status.success() && stderr(&o).contains("directory is inside"), "{o:?}");
+    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 0);
+
+    let outside = std::env::temp_dir();
+    let o = edit(&outside);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(std::fs::read_to_string(d.join("doc.nova")).unwrap(), before, "nothing edited, nothing resealed");
+}
+
+/// `nvf keygen` writes a private identity that seals and unseals, never overwrites
+/// one, and makes none for agents.
+#[test]
+fn keygen_makes_a_private_identity() {
+    let d = classified("keygen");
+    let o = nvf(&d, &["keygen", "-o", "id.txt"], "");
+    assert!(o.status.success(), "{o:?}");
+    let recipient = stdout(&o).trim().to_owned();
+    assert!(recipient.starts_with("age1"), "{recipient}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(d.join("id.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    assert!(!nvf(&d, &["keygen", "-o", "id.txt"], "").status.success(), "overwrote the identity");
+    let id = d.join("id.txt");
+    let seal = run(command(&d).env("NOVA_IDENTITY", &id).args(["seal", "doc.nova"]), "");
+    assert!(seal.status.success(), "{seal:?}");
+    assert!(std::fs::read_to_string(d.join("doc.nova")).unwrap().contains(&recipient));
+    assert!(run(command(&d).env("NOVA_IDENTITY", &id).args(["unseal", "doc.nova"]), "").status.success());
+
+    let agent = run(command(&d).env("NOVA_AGENT", "on").args(["keygen", "-o", "agent.txt"]), "");
+    assert!(!agent.status.success() && !d.join("agent.txt").exists(), "{agent:?}");
+}
+
+/// `--passphrase` wraps the data key under `NOVA_PASSPHRASE` with Argon2id: no age
+/// identity needed, another passphrase does not unseal, and a rotation keeps it.
+#[test]
+fn passphrase_seals_without_an_identity() {
+    let d = classified("passphrase");
+    let with = |pass: &str, args: &[&str]| run(command(&d).env("NOVA_PASSPHRASE", pass).args(args), "");
+    assert!(
+        !nvf(&d, &["seal", "--passphrase", "doc.nova"], "").status.success(),
+        "sealed without a passphrase"
+    );
+    let seal = with("pw", &["seal", "--passphrase", "doc.nova"]);
+    assert!(seal.status.success(), "{seal:?}");
+    let sealed = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    assert!(sealed.contains("@seal argon2id(m=65536,t=3,p=4,salt="), "{sealed}");
+
+    assert!(with("pw", &["unseal", "doc.nova"]).status.success());
+    assert!(!with("other", &["unseal", "doc.nova"]).status.success());
+    assert!(with("pw", &["seal", "--rotate", "doc.nova"]).status.success());
+    let rotated = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    assert!(rotated.contains("@seal argon2id(") && rotated != sealed);
+    assert!(with("pw", &["unseal", "doc.nova"]).status.success());
+}
