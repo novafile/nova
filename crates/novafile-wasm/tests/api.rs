@@ -147,7 +147,7 @@ fn seal_and_unseal_with_age() {
     use age::secrecy::ExposeSecret as _;
     use novafile_wasm::{age_unwrap, age_wrap, generate_key, seal_with_key, stanzas, unseal_with_key};
     let src = "@schema demo.test/app@1.0.0\n# app\nname: demo\ntoken: hunter2\npin: 4711\n";
-    let id = age::x25519::Identity::generate();
+    let id = x25519_identity();
     let identity = format!("# test\n{}\n", id.to_string().expose_secret());
     let key = generate_key();
     let st = age_wrap(&key, &id.to_public().to_string()).unwrap();
@@ -174,4 +174,10 @@ fn layers_merge_and_validate_partially() {
     assert_eq!(merged, "# base\nname: demo\nport: 8080\n");
     assert_eq!(validate_partial("port: 1\n", SCHEMA, None).unwrap(), "port: 1\n");
     expect_err(validate_partial("port: x\n", SCHEMA, None), ErrorKind::Invalid, "src");
+}
+
+/// A new age X25519 identity, the kind `@seal age` lines use (deprecated in age 0.13).
+#[expect(deprecated, reason = "the `age` stanza kind is X25519")]
+fn x25519_identity() -> age::x25519::Identity {
+    age::x25519::Identity::generate()
 }

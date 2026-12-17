@@ -1,4 +1,6 @@
 //! Key providers for age X25519 keys (`age1…` recipients, `AGE-SECRET-KEY-1…` identities).
+// age 0.13 deprecates X25519 for post-quantum recipients; `@seal age` lines are X25519.
+#![expect(deprecated, reason = "the `age` stanza kind is X25519; a post-quantum kind is a format change")]
 
 use crate::{DataKey, Error, Identity, Recipient, Stanza};
 use std::str::FromStr;

@@ -147,8 +147,8 @@ fn unsealed_value_is_type_checked() {
 #[test]
 fn age_wraps_the_key_in_the_header() {
     let s = schema();
-    let me = AgeIdentity::parse(age::x25519::Identity::generate().to_string().expose_secret()).unwrap();
-    let other = AgeIdentity::parse(age::x25519::Identity::generate().to_string().expose_secret()).unwrap();
+    let me = AgeIdentity::parse(x25519_identity().to_string().expose_secret()).unwrap();
+    let other = AgeIdentity::parse(x25519_identity().to_string().expose_secret()).unwrap();
     let rs = me.recipients();
     let recipients: Vec<&dyn Recipient> = rs.iter().map(|r| r as &dyn Recipient).collect();
 
@@ -403,4 +403,10 @@ fn set_errors_do_not_repeat_the_value() {
         .set(&s, &key, &Path::parse("services[id=nope].db_url").unwrap(), Value::String("hunter2".into()))
         .unwrap_err();
     assert!(!e.to_string().contains("hunter2"), "{e}");
+}
+
+/// A new age X25519 identity, the kind `@seal age` lines use (deprecated in age 0.13).
+#[expect(deprecated, reason = "the `age` stanza kind is X25519")]
+fn x25519_identity() -> age::x25519::Identity {
+    age::x25519::Identity::generate()
 }

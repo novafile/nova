@@ -4,7 +4,7 @@
 
 use crate::{DataKey, Error, Identity, NONCE_LEN, Recipient, Stanza};
 use base64::Engine as _;
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload, rand_core::RngCore as _};
+use chacha20poly1305::aead::{Aead, Generate as _, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 /// The stanza kind of keys wrapped under a passphrase.
@@ -109,8 +109,7 @@ impl PassphraseKey {
 
 impl Recipient for PassphraseKey {
     fn wrap(&self, key: &DataKey) -> Result<Stanza, Error> {
-        let mut salt = [0u8; SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        let salt = <[u8; SALT_LEN]>::generate();
         let Cost { m, t, p } = DEFAULT_COST;
         let mut stanza = Stanza {
             kind: ARGON2ID_KIND.to_owned(),
@@ -123,7 +122,7 @@ impl Recipient for PassphraseKey {
             ..Stanza::default()
         };
         let kek = self.derive(&stanza)?;
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let nonce = XNonce::generate();
         let ct = XChaCha20Poly1305::new(&(*kek.as_bytes()).into())
             .encrypt(
                 &nonce,
@@ -144,15 +143,14 @@ impl Identity for PassphraseKey {
             return Ok(None);
         }
 
-        if stanza.body.len() < NONCE_LEN {
+        let Some((nonce, ct)) = stanza.body.split_first_chunk::<NONCE_LEN>() else {
             return Err(Error::Format("argon2id: wrapped key is too short".into()));
-        }
+        };
 
         let kek = self.derive(stanza)?;
-        let (nonce, ct) = stanza.body.split_at(NONCE_LEN);
         let plain = XChaCha20Poly1305::new(&(*kek.as_bytes()).into())
             .decrypt(
-                XNonce::from_slice(nonce),
+                &XNonce::from(*nonce),
                 Payload {
                     msg: ct,
                     aad: &PassphraseKey::aad(stanza),

@@ -30,7 +30,7 @@ novafile-seal = { workspace = true, optional = true }
 serde.workspace = true
 
 [dev-dependencies]
-age = { version = "0.11", default-features = false }
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 novafile-seal = { workspace = true, features = ["age"] }
 novafile-schema.workspace = true
 serde_json.workspace = true

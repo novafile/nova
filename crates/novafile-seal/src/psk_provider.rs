@@ -3,7 +3,7 @@
 //! hold one shared secret, such as a CI system or a deploy target.
 
 use crate::{DataKey, Error, Identity, NONCE_LEN, Recipient, Stanza};
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use chacha20poly1305::aead::{Aead, Generate as _, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 /// The stanza kind of keys wrapped under a pre-shared key.
@@ -55,7 +55,7 @@ impl PskKey {
 impl Recipient for PskKey {
     fn wrap(&self, key: &DataKey) -> Result<Stanza, Error> {
         let mut stanza = self.stanza();
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let nonce = XNonce::generate();
         let aad = PskKey::aad(&stanza);
         let ct = XChaCha20Poly1305::new(&(*self.key.as_bytes()).into())
             .encrypt(
@@ -81,14 +81,13 @@ impl Identity for PskKey {
             return Err(Error::Format(format!("@seal {}: psk takes only `id`", stanza.mechanism())));
         }
 
-        if stanza.body.len() < NONCE_LEN {
+        let Some((nonce, ct)) = stanza.body.split_first_chunk::<NONCE_LEN>() else {
             return Err(Error::Format("psk: wrapped key is too short".into()));
-        }
+        };
 
-        let (nonce, ct) = stanza.body.split_at(NONCE_LEN);
         let plain = XChaCha20Poly1305::new(&(*self.key.as_bytes()).into())
             .decrypt(
-                XNonce::from_slice(nonce),
+                &XNonce::from(*nonce),
                 Payload {
                     msg: ct,
                     aad: &PskKey::aad(stanza),
