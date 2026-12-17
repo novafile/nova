@@ -1037,7 +1037,9 @@ fn replaced_keys_are_not_written_under() {
     let edited = mine.replace(&label, "age1lggyhqrw2nlhcxprm67z43rta597azn8gknawjehu9d9dl0jq3yqqvfafg");
     std::fs::write(d.join("doc.nova"), &edited).unwrap();
     let o = nvf_with_key(&d, &["seal", "--rotate", "--keep-recipients", "doc.nova"], "");
-    assert!(!o.status.success() && stderr(&o).contains("edited the header"), "{o:?}");
+    // The message wraps anywhere: compare its words.
+    let words = stderr(&o).split_whitespace().filter(|w| *w != "│").collect::<Vec<_>>().join(" ");
+    assert!(!o.status.success() && words.contains("edited the header"), "{o:?}");
     assert_eq!(std::fs::read_to_string(d.join("doc.nova")).unwrap(), edited);
 }
 

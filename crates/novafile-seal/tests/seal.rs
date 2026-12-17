@@ -168,6 +168,37 @@ fn age_wraps_the_key_in_the_header() {
     assert!("age1qqq".parse::<AgeRecipient>().is_err());
 }
 
+/// New identities are post-quantum; a document sealed for one post-quantum and one
+/// X25519 recipient opens with either identity, and its labels round-trip whole.
+#[test]
+fn post_quantum_and_x25519_keys_share_a_document() {
+    let s = schema();
+    let (pq_text, pq_recipient) = AgeIdentity::generate();
+    assert!(
+        pq_text.contains("AGE-SECRET-KEY-PQ-1") && pq_recipient.to_string().starts_with("age1pq1"),
+        "{pq_text}"
+    );
+    let pq = AgeIdentity::parse(&pq_text).unwrap();
+    let classic = AgeIdentity::parse(x25519_identity().to_string().expose_secret()).unwrap();
+    let rs = [pq.recipients(), classic.recipients()].concat();
+    let recipients: Vec<&dyn Recipient> = rs.iter().map(|r| r as &dyn Recipient).collect();
+
+    let key = DataKey::generate();
+    let src = format!("@schema acme.example/ops@1.0.0\n{DOC}");
+    let doc = novafile_text::parse_document(&src).unwrap();
+    let sealed = seal(&doc.value().unwrap(), &s, &key, false).unwrap();
+    let header = with_seal_lines(&src, &wrap_key(&key, &recipients).unwrap());
+    let text = novafile_text::render_preserving(&header, &sealed, Profile::Human).unwrap();
+
+    let read = novafile_text::parse_document(&text).unwrap();
+    let st = stanzas(&read.directives).unwrap();
+    assert_eq!(st[0].label, pq_recipient.to_string());
+    assert!(st[0].short_label().len() < 50 && st[0].short_label().starts_with("age1pq1"));
+    assert_eq!(unwrap_key(&st, &[&pq as &dyn Identity]).unwrap(), key);
+    assert_eq!(unwrap_key(&st, &[&classic as &dyn Identity]).unwrap(), key);
+    assert!(st[0].label.parse::<AgeRecipient>().is_ok());
+}
+
 /// Trait objects from other providers plug in: a test provider that "wraps" by XOR.
 #[test]
 fn custom_providers_plug_in() {

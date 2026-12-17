@@ -127,6 +127,19 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// `text` for messages: kept if short, else its first 20 and last 8 characters.
+#[must_use]
+pub fn short(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 40 {
+        return text.to_owned();
+    }
+
+    let head: String = chars[..20].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 /// A 256-bit data key. Its `Debug` output never shows the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DataKey([u8; 32]);
@@ -248,6 +261,13 @@ impl Stanza {
 
         let params: Vec<String> = self.params.iter().map(|(k, v)| format!("{k}={v}")).collect();
         format!("{}({})", self.kind, params.join(","))
+    }
+
+    /// The label for messages: a long one (a post-quantum recipient has about 2000
+    /// characters) shortened to its start and end, enough to tell keys apart.
+    #[must_use]
+    pub fn short_label(&self) -> String {
+        short(&self.label)
     }
 
     /// The value of the parameter `name`.

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 /// the agent that turned it off, so reading the user's key asks the user first.
 pub(crate) static AGENT_OFF_BY: OnceLock<String> = OnceLock::new();
 
-/// The environment variable naming the identity: an `AGE-SECRET-KEY-1…` key, or the
+/// The environment variable naming the identity: an `AGE-SECRET-KEY-PQ-1…` or `AGE-SECRET-KEY-1…` key, or the
 /// path of an age identity file.
 const IDENTITY_ENV: &str = "NOVA_IDENTITY";
 
@@ -41,7 +41,7 @@ fn identity(agent: bool) -> R<Option<AgeIdentity>> {
             v.to_owned()
         } else if v.trim_start().starts_with("age1") {
             return Err(format!(
-                "{IDENTITY_ENV} holds a public key (a recipient); it needs the secret key (AGE-SECRET-KEY-1…) or the path of an identity file"
+                "{IDENTITY_ENV} holds a public key (a recipient); it needs the secret key (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…) or the path of an identity file"
             )
             .into());
         } else {
@@ -210,10 +210,11 @@ fn label_mismatch(stanza: &Stanza, age: Option<&AgeIdentity>) -> Option<String> 
     let age = age.filter(|_| stanza.kind == novafile_seal::AGE_KIND && !stanza.label.is_empty())?;
     let mine: Vec<String> = age.recipients().iter().map(ToString::to_string).collect();
     (!mine.contains(&stanza.label)).then(|| {
+        let short: Vec<String> = mine.iter().map(|m| novafile_seal::short(m)).collect();
         format!(
             "the @seal line your key opens is labelled {}, but your key is {}: someone edited the header",
-            stanza.label,
-            mine.join(", ")
+            stanza.short_label(),
+            short.join(", ")
         )
     })
 }
@@ -292,7 +293,7 @@ pub(crate) fn trust(file: &Path, agent: bool) -> R<()> {
 /// The recipients of `stanzas` on stderr, one per line.
 fn print_recipients(stanzas: &[Stanza]) {
     for s in stanzas {
-        let who = if s.label.is_empty() { "(no label)" } else { &s.label };
+        let who = if s.label.is_empty() { "(no label)".to_owned() } else { s.short_label() };
         eprintln!("  {} {who}", s.mechanism());
     }
 }
@@ -514,7 +515,7 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
 
 /// The error of `--rotate` without recipients: the header's, to pass on deliberately.
 fn unnamed_recipients(file: &Path, stanzas: &[Stanza]) -> String {
-    let mut names: Vec<String> = stanzas.iter().map(|s| format!("{} {}", s.mechanism(), s.label)).collect();
+    let mut names: Vec<String> = stanzas.iter().map(|s| format!("{} {}", s.mechanism(), s.short_label())).collect();
     names.dedup();
     format!(
         "{}: --rotate needs the recipients of the new key. Pass each with --recipient (and --passphrase to keep a passphrase), or --keep-recipients for those the header names, which anyone who can write the file can edit:\n  {}",

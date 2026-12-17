@@ -9,8 +9,8 @@ back as an int checked against its type.
 
 | Word | Meaning |
 | --- | --- |
-| identity | Your secret key file (`AGE-SECRET-KEY-1…`), made by `nvf keygen`. Never commit it |
-| recipient | The public half of an identity (`age1…`); safe to share and listed in the file |
+| identity | Your secret key file (`AGE-SECRET-KEY-PQ-1…`, post-quantum; older `AGE-SECRET-KEY-1…` keys still work), made by `nvf keygen`. Never commit it |
+| recipient | The public half of an identity (`age1pq1…`, about 2000 characters, or `age1…`); safe to share and listed in the file |
 | data key | One random key per document; it encrypts the values |
 | `@seal` line (stanza) | The data key, wrapped for one recipient |
 | classified | A value the schema marks `@secret` or `@personal` |
