@@ -3,6 +3,7 @@ on:
   push:
     tags: ["v*.*.*"]
   # Builds and releases an existing tag, e.g. one cut before this workflow existed.
+  # Run it on the tag (--ref vX.Y.Z) for the npm job to publish.
   workflow_dispatch:
     inputs:
       tag:
@@ -277,8 +278,13 @@ jobs:
   # The first version was published by hand, because npm sets up trust only for an existing package.
   # It waits only for its own build: the package does not contain the native binaries, and macOS
   # runners can stay queued for a long time.
+  # It publishes only from a tag ref: a tag push, or a manual run started on the tag itself
+  # (`gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`). The `npm` environment allows only
+  # v*.*.* tags as well, so removing this condition on a branch does not let a run publish.
   npm:
     needs: build-npm
+    if: github.ref_type == 'tag' && (!inputs.tag || inputs.tag == github.ref_name)
+    environment: npm
     runs-on: ubuntu-latest
     permissions:
       id-token: write
