@@ -622,7 +622,13 @@ fn classified_values_are_redacted() {
         ("@schema acme.test/sec@1.0.0\nuser: 1\ntoken: hunter2\n", true),
     ] {
         open(&c, &doc, text);
-        assert_eq!(c.diagnostics_for(&doc).as_array().unwrap().is_empty(), !invalid);
+        // The secret is in clear, so `classified-in-clear` warns, without the value.
+        let d = c.diagnostics_for(&doc);
+        assert_eq!(d.to_string().contains("nova::invalid"), invalid, "{d}");
+        assert!(
+            d.to_string().contains("classified-in-clear") != invalid && !d.to_string().contains("hunter2"),
+            "{d}"
+        );
         let md = hover_text(&mut c, &doc, 2, 9);
         assert!(md.contains("@redacted") && md.contains("@secret") && !md.contains("hunter2"), "{md}");
         let symbols = c.request("textDocument/documentSymbol", json!({"textDocument": {"uri": doc}}));
@@ -717,4 +723,150 @@ fn hover_shows_documentation() {
     c.notify("exit", Value::Null);
     server.join().unwrap();
     std::fs::remove_dir_all(dir).ok();
+}
+
+impl Client {
+    /// The error message of a request that must fail.
+    fn request_err(&mut self, method: &str, params: Value) -> String {
+        self.next += 1;
+        let id = RequestId::from(self.next);
+        self.conn
+            .sender
+            .send(Message::Request(Request::new(id.clone(), method.into(), params)))
+            .unwrap();
+        loop {
+            match self.conn.receiver.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Message::Response(r) if r.id == id => return r.response_result.expect_err("the request should fail").message,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Sealing from the editor (proposal 0012): the lint and its quick fix, sealing,
+/// unsealing, resealing an edited clear copy, setting and revealing one secret.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one session through every sealing request")]
+fn sealed_values() {
+    let dir = std::env::temp_dir().join(format!("novafile-lsp-sealed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.novs"), include_str!("../../../examples/sealed/app.novs")).unwrap();
+    let clear = include_str!("../../../examples/sealed/app.nova");
+    let (client, server) = serve(&dir);
+    let mut c = Client { conn: client, next: 0 };
+    let root = base(&dir);
+    let init = c.request(
+        "initialize",
+        json!({"capabilities": {}, "rootUri": root, "workspaceFolders": [{"uri": root, "name": "t"}], "initializationOptions": {"sealCommands": true}}),
+    );
+    assert_eq!(init["capabilities"]["experimental"]["novaSeal"], 1);
+    c.notify("initialized", json!({}));
+    let uri = format!("{root}/app.nova");
+    let secrets = ["correct-horse-battery-staple", "sk_test_not_a_real_token", "bank-demo-token", "4711"];
+
+    // The lint uses the schema; its messages name paths, never values.
+    open(&c, &uri, clear);
+    let d = c.diagnostics();
+    let lint: Vec<&Value> = d
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "nova::lint::classified-in-clear")
+        .collect();
+    assert_eq!(lint.len(), 4, "{d}");
+    assert!(secrets.iter().all(|s| !d.to_string().contains(s)), "{d}");
+
+    // Quick fixes on the password line, for the client's commands.
+    let password = clear.lines().position(|l| l.contains("password:")).unwrap();
+    let range = json!({"start": {"line": password, "character": 0}, "end": {"line": password, "character": 0}});
+    let actions = c.request(
+        "textDocument/codeAction",
+        json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}),
+    );
+    let titles: Vec<&str> = actions.as_array().unwrap().iter().map(|a| a["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Seal the secrets of this document", "Set secret `db.password`…"]);
+    assert_eq!(actions[1]["command"]["arguments"], json!([uri, "db.password"]));
+    // None on personal data, which this document does not seal.
+    let on_call = clear.lines().position(|l| l.contains("phone:")).unwrap();
+    let range = json!({"start": {"line": on_call, "character": 0}, "end": {"line": on_call, "character": 0}});
+    let actions = c.request(
+        "textDocument/codeAction",
+        json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}),
+    );
+    assert_eq!(actions, json!([]));
+
+    // Seal: no secret left, comments kept.
+    let (identity, _) = novafile_seal::AgeIdentity::generate();
+    let r = c.request("nova/seal", json!({"uri": uri, "text": clear, "identity": identity}));
+    assert_eq!(r["sealed"], 4);
+    let sealed = r["text"].as_str().unwrap().to_owned();
+    assert!(sealed.contains("@seal age ") && sealed.contains("# Before sealing"), "{sealed}");
+    assert!(secrets.iter().all(|s| !sealed.contains(s)), "{sealed}");
+
+    // The open document is now sealed: no lint, and the hover names the type.
+    c.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": sealed}]}),
+    );
+    let d = c.diagnostics();
+    assert!(!d.to_string().contains("classified-in-clear"), "{d}");
+    let pin_line = sealed.lines().position(|l| l.contains("pin:")).unwrap();
+    let pin_at = json!({"line": pin_line, "character": 10});
+    let hover = c.request("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": pin_at}));
+    let md = hover["contents"]["value"].as_str().unwrap();
+    assert!(md.contains("· sealed") && md.contains("`u16 @secret`"), "{md}");
+    let classified = c.request("nova/classified", json!({"uri": uri, "text": sealed}));
+    assert!(
+        classified
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["path"] == "services[1].pin" && m["sealed"] == true),
+        "{classified}"
+    );
+
+    // Unseal: the typed clear document, without @seal lines.
+    let r = c.request("nova/unseal", json!({"uri": uri, "text": sealed, "identity": identity}));
+    let opened = r["text"].as_str().unwrap();
+    assert!(
+        !opened.contains("@seal ") && opened.contains("pin: 4711") && opened.contains("correct-horse-battery-staple"),
+        "{opened}"
+    );
+
+    // Reseal an edited clear copy: only the edited value changes.
+    let edited = opened.replace("correct-horse-battery-staple", "new-password");
+    let r = c.request("nova/reseal", json!({"uri": uri, "text": sealed, "clear": edited, "identity": identity}));
+    let resealed = r["text"].as_str().unwrap();
+    let changed: Vec<(&str, &str)> = sealed.lines().zip(resealed.lines()).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].1.trim_start().starts_with("password: @sealed("), "{changed:?}");
+
+    // Set one secret, typed by the schema, then reveal it.
+    let r = c.request(
+        "nova/setSecret",
+        json!({"uri": uri, "text": resealed, "identity": identity, "path": "services[id=bank].pin", "value": "1234"}),
+    );
+    let set = r["text"].as_str().unwrap();
+    assert!(!set.contains("1234"), "{set}");
+    let r = c.request("nova/reveal", json!({"uri": uri, "text": set, "identity": identity, "position": pin_at}));
+    assert_eq!(r, json!({"path": "services[1].pin", "value": "1234"}));
+
+    // Failures: another identity, an unclassified path, a value that is not a u16.
+    let (stranger, _) = novafile_seal::AgeIdentity::generate();
+    let e = c.request_err("nova/unseal", json!({"uri": uri, "text": set, "identity": stranger}));
+    assert!(e.contains("no identity unwraps"), "{e}");
+    let e = c.request_err(
+        "nova/setSecret",
+        json!({"uri": uri, "text": set, "identity": identity, "path": "db.user", "value": "x"}),
+    );
+    assert!(e.contains("not classified"), "{e}");
+    let e = c.request_err(
+        "nova/setSecret",
+        json!({"uri": uri, "text": set, "identity": identity, "path": "services[id=bank].pin", "value": "secret-pin"}),
+    );
+    assert!(!e.contains("secret-pin"), "{e}");
+
+    c.request("shutdown", json!(null));
+    c.notify("exit", json!(null));
+    server.join().unwrap();
 }

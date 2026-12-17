@@ -47,9 +47,35 @@ JavaScript objects, so no value loses precision. `profile` is `"human"` (the def
 | `revision(src)` | The SHA-256 revision of the document |
 | `encode(src, { canonical? }?)` | One binary frame (`Uint8Array`) |
 | `decode(bytes, profile?)` | NOVA text of one binary frame |
+| `validatePartial(src, schema, profile?)` | Like `validate`, for one configuration layer: fields may be absent, no defaults |
+| `merge(lower, upper, profile?)` | `upper` merged over `lower` key by key, with `lower`'s comments and layout |
+| `generateKey()` | A new random data key (32 bytes) for sealing |
+| `stanzas(src)` | The `@seal` lines of a sealed document, as `{ kind, params, body, label }` objects (type `SealStanza`) |
+| `ageWrap(key, recipient)` | A `SealStanza` with `key` wrapped for an age recipient (`age1…`) |
+| `ageUnwrap(src, identity)` | The data key of a sealed document, unwrapped with an age identity file's text |
+| `sealWithKey(src, schema, key, stanzas?, personal?)` | The document with every `@secret` value sealed, and the given `@seal` lines |
+| `unsealWithKey(src, schema, key)` | The document with its sealed values in clear, without `@seal` lines |
 
 Since 0.8.3, `toJson` and `encode` take an options object instead of booleans, and `profile`
 is optional. A boolean in place of the options throws an `argument` error.
+
+## Sealed values
+
+A sealed document stores each `@secret` value encrypted, so the file holds no secret in clear
+(proposal 0012). Its data key sits in `@seal` lines, wrapped for each recipient. The calls are
+key-level: unwrap the key with `ageUnwrap`, or with your own key service, then unseal.
+
+```js
+import { ageUnwrap, unsealWithKey, stanzas } from "@novafile/nova";
+
+const key = ageUnwrap(src, identityFileText);          // or:
+const kms = stanzas(src).find((s) => s.kind === "aws-kms");
+const key2 = await myKms.decrypt(kms.body);            // 32 bytes
+const clear = unsealWithKey(src, schema, key);         // throws a `sealed` error for a wrong key
+```
+
+To seal for a key service, wrap the key yourself and pass `{ kind: "aws-kms", params: [["region", region]], body: wrapped, label: keyArn }` (parameters are optional; their order is bound into the wrapped key)
+in `sealWithKey`'s stanzas.
 
 ## Errors
 
@@ -59,7 +85,7 @@ the `TypeError` of the WebAssembly glue instead.
 
 | Property | Meaning |
 | --- | --- |
-| `kind` | `syntax`, `schema`, `reference` (the document names another schema), `invalid`, `conflict` (the patch does not apply), `query`, `lossy`, `frame` or `argument` |
+| `kind` | `syntax`, `schema`, `reference` (the document names another schema), `invalid`, `conflict` (the patch does not apply), `query`, `lossy`, `frame`, `argument` or `sealed` (a wrong data key, or a changed or moved sealed value) |
 | `input` | The argument the error refers to: `src`, `patch`, `schema`, `json`, `query`, `a`, `b`, `bytes`, `profile` or `options` |
 | `line`, `col` | 1-based position in that argument, when known |
 | `issues` | `{ path, message }` for each problem of an `invalid` or `lossy` error; empty otherwise. `path` uses the syntax `get` takes, such as `services[0].port` |

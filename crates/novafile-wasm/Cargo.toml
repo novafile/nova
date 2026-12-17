@@ -17,6 +17,12 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["age"]
+# `ageWrap` and `ageUnwrap`: age X25519 keys built in (about 380 KB of WebAssembly).
+# Without it, JavaScript wraps and unwraps data keys itself, with an age library or a key service.
+age = ["novafile-seal/age"]
+
 [dependencies]
 novafile-value = { workspace = true, features = ["revision"] }
 novafile-text.workspace = true
@@ -24,8 +30,12 @@ novafile-binary.workspace = true
 novafile-schema.workspace = true
 novafile-patch.workspace = true
 novafile-json.workspace = true
+novafile-seal.workspace = true
 js-sys.workspace = true
 wasm-bindgen.workspace = true
+
+[dev-dependencies]
+age = { version = "0.11", default-features = false }
 
 [lints]
 workspace = true

@@ -117,6 +117,26 @@ fn resolutions(d: &Path, prefix: &str, schema: &novafile_schema::Schema, resolve
     }
 }
 
+/// The text cases under `d`: `valid/*.nova` give canonical text, revision and
+/// canonical binary; `invalid/*.nova` must fail to parse.
+///
+/// # Panics
+///
+/// Panics if a case contradicts its directory.
+fn texts(d: &Path, out: &mut Vec<(PathBuf, J)>) {
+    for f in files(&d.join("valid"), "nova") {
+        let v = novafile_text::parse(&read(&f)).unwrap_or_else(|e| panic!("{} should be valid: {e}", f.display()));
+        out.push((expect_path(&f), value_expect(&v)));
+    }
+
+    for f in files(&d.join("invalid"), "nova") {
+        let e = novafile_text::parse(&read(&f))
+            .err()
+            .unwrap_or_else(|| panic!("{} should be invalid", f.display()));
+        out.push((expect_path(&f), json!({"error": true, "line": e.line, "col": e.col, "message": e.message})));
+    }
+}
+
 /// Every `(expectation file, expected JSON)` pair under `root`.
 ///
 /// # Panics
@@ -132,17 +152,7 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
     let mut out = Vec::new();
 
     // text: parse; valid inputs give canonical text, revision and canonical binary.
-    for f in files(&root.join("text/valid"), "nova") {
-        let v = novafile_text::parse(&read(&f)).unwrap_or_else(|e| panic!("{} should be valid: {e}", f.display()));
-        out.push((expect_path(&f), value_expect(&v)));
-    }
-
-    for f in files(&root.join("text/invalid"), "nova") {
-        let e = novafile_text::parse(&read(&f))
-            .err()
-            .unwrap_or_else(|| panic!("{} should be invalid", f.display()));
-        out.push((expect_path(&f), json!({"error": true, "line": e.line, "col": e.col, "message": e.message})));
-    }
+    texts(&root.join("text"), &mut out);
 
     // binary: decode.
     for f in files(&root.join("binary/valid"), "bin") {
@@ -323,6 +333,41 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
                     j
                 }
             },
+        };
+
+        out.push((d.join("expect.json"), e));
+    }
+
+    // sealed values (proposal 0012), apart from the normative categories until it is merged:
+    // the literal, its placement, and unsealing with the data key in `key.hex`.
+    texts(&root.join("sealed/text"), &mut out);
+    let sealed_schema = root.join("sealed/schema");
+    if sealed_schema.is_dir() {
+        let schema = novafile_schema::parse_schema(&read(&sealed_schema.join("schema.novs"))).unwrap();
+        resolutions(&sealed_schema, "", &schema, novafile_schema::Schema::resolve, &mut out);
+    }
+
+    for d in dirs(&root.join("sealed/unseal")) {
+        let schema = novafile_schema::parse_schema(&read(&d.join("schema.novs"))).unwrap();
+        let doc = novafile_text::parse(&read(&d.join("doc.nova"))).unwrap();
+        let key_hex = read(&d.join("key.hex"));
+        let key_bytes: Vec<u8> = (0..key_hex.trim().len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&key_hex.trim()[i..i + 2], 16).unwrap())
+            .collect();
+        let key = novafile_seal::DataKey::from_bytes(&key_bytes).unwrap();
+        let e = match novafile_seal::unseal(&doc, &schema, &key) {
+            Ok(v) => value_expect(&v),
+            Err(e) => {
+                let kind = match &e {
+                    novafile_seal::Error::Decrypt(_) => "decrypt",
+                    novafile_seal::Error::Invalid(_) => "invalid",
+                    novafile_seal::Error::Unplaced(_) => "unplaced",
+                    _ => "format",
+                };
+
+                json!({"error": kind, "message": e.to_string()})
+            }
         };
 
         out.push((d.join("expect.json"), e));

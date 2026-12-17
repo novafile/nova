@@ -205,6 +205,11 @@ pub(crate) fn typed_literal(name: &str, arg: &str) -> Result<Value, String> {
                 .decode(arg)
                 .map_err(|e| format!("invalid base64 in @bytes: {e}"))?,
         ),
+        "sealed" => Value::sealed(
+            base64::engine::general_purpose::STANDARD
+                .decode(arg)
+                .map_err(|e| format!("invalid base64 in @sealed: {e}"))?,
+        ),
         "float" => Value::Float(match arg {
             "nan" => f64::NAN,
             "inf" => f64::INFINITY,

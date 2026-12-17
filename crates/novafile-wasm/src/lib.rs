@@ -19,9 +19,14 @@
 
 mod error;
 mod options;
+mod seal;
 
 pub use error::{Error, ErrorKind, Issue, is_nova_error};
+pub use novafile_seal::Stanza;
 pub use options::{EncodeOptions, ToJsonOptions};
+#[cfg(feature = "age")]
+pub use seal::{age_unwrap, age_wrap, age_wrap_js};
+pub use seal::{generate_key, merge, seal_with_key, seal_with_key_js, stanzas, stanzas_js, unseal_with_key, validate_partial};
 
 use std::cell::RefCell;
 

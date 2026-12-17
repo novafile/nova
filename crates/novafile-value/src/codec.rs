@@ -559,6 +559,20 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    /// The tag of a variant with payload: a [`tag_name`](Self::tag_name), or
+    /// [`SEALED_TAG`](crate::SEALED_TAG) when a `bytes` payload follows (proposal 0012).
+    fn payload_tag_name(&mut self) -> Result<&'a str, DecodeError> {
+        let t = self.string()?;
+        if t == crate::SEALED_TAG && self.buf.get(self.pos) == Some(&tag::BYTES) {
+            return Ok(t);
+        }
+
+        match crate::variant_tag(t) {
+            Ok(_) => Ok(t),
+            Err(m) => self.err(m),
+        }
+    }
+
     /// Read a string header and resolve it: a literal is validated as UTF-8 and
     /// appended to the string table, a back-reference is looked up in it.
     fn string(&mut self) -> Result<&'a str, DecodeError> {
@@ -847,7 +861,7 @@ impl<'a> Decoder<'a> {
                 (T::variant(name, None), want.then_some(Node::Variant(name, None)))
             }
             tag::VARIANT => {
-                let name = self.tag_name()?;
+                let name = self.payload_tag_name()?;
                 self.depth += 1;
                 let (p, id) = self.value::<T>(want)?;
                 self.depth -= 1;
@@ -1139,6 +1153,16 @@ mod tests {
     use super::*;
 
     /// Variant tags are non-empty strings: the empty tag is rejected, `at start` decodes.
+    #[test]
+    fn sealed_tag_decodes_only_with_bytes_payload() {
+        let sealed = crate::Value::sealed(vec![1, 2, 3]);
+        assert_eq!(decode(&encode(&sealed, EncodeOptions::default())).unwrap(), sealed);
+        let forged = crate::Value::Variant(crate::SEALED_TAG.into(), Some(Box::new(crate::Value::Int(1))));
+        assert!(decode(&encode(&forged, EncodeOptions::default())).is_err());
+        let unit = crate::Value::Variant(crate::SEALED_TAG.into(), None);
+        assert!(decode(&encode(&unit, EncodeOptions::default())).is_err());
+    }
+
     #[test]
     fn variant_tags_must_not_be_empty() {
         let e = decode(&[tag::UNIT_VARIANT, 0]).unwrap_err();

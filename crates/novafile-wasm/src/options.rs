@@ -27,9 +27,24 @@ export interface EncodeOptions {
   canonical?: boolean;
 }
 
+/** The data key of a sealed document, wrapped for one recipient: one `@seal` line. */
+export interface SealStanza {
+  /** Which key service unwraps it: `age`, `psk`, or a name of your own such as `aws-kms`. Lowercase letters, digits and `-`. */
+  kind: string;
+  /**
+   * The mechanism's parameters, in order, such as `[["id", "deploy"]]` for `psk(id=deploy)`.
+   * The order is part of the wrapped key's associated data: keep it.
+   */
+  params?: [string, string][];
+  /** The wrapped key; only its key service can read it. */
+  body: Uint8Array;
+  /** Who it is for, such as a public key or a key ARN. For people; not used to unwrap. */
+  label?: string;
+}
+
 /** What went wrong in a call. */
 export type NovaErrorKind =
-  "syntax" | "schema" | "reference" | "invalid" | "conflict" | "query" | "lossy" | "frame" | "argument";
+  "syntax" | "schema" | "reference" | "invalid" | "conflict" | "query" | "lossy" | "frame" | "argument" | "sealed";
 
 /** One problem at a path in a value. */
 export interface NovaIssue {

@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: CC0-1.0
+# Schema for the sealed values example (proposal 0012). The classes decide what is
+# sealed: every `@secret` value; `@personal` ones only with `nvf seal --personal`.
+@schema payments@1.0.0
+@root App
+
+record App:
+  name: string
+  http: Http
+  db: Db
+  services: Service[]
+  # Who to call when it breaks: personal data, kept in clear unless sealed with --personal.
+  on_call?: Contact
+
+record Http:
+  port: u16 @range(1..)
+
+record Db:
+  url: string
+  user: string
+  password: string @secret
+
+# Keyed by `id`, so a sealed value stays bound to its service when the list is reordered.
+record Service:
+  id: string @key
+  endpoint: string
+  api_token: string @secret
+  # A secret need not be a string: it comes back as an int and is checked against u16.
+  pin?: u16 @secret
+
+record Contact @personal:
+  name: string
+  phone: string

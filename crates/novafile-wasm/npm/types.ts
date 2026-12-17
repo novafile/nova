@@ -1,6 +1,10 @@
 // Type check of the published declarations: build.sh runs `tsc --noEmit --strict` on this file
 // against the installed tarball. It is never executed. Each @ts-expect-error must stay an error.
-import init, { decode, diff, encode, format, fromJson, get, isNovaError, patch, revision, toJson, validate } from "@novafile/nova";
+import init, {
+  ageUnwrap, ageWrap, decode, diff, encode, format, fromJson, generateKey, get, isNovaError, merge, patch, revision,
+  sealWithKey, stanzas, toJson, unsealWithKey, validate, validatePartial,
+} from "@novafile/nova";
+import type { SealStanza } from "@novafile/nova";
 import type { EncodeOptions, NovaError, NovaErrorKind, NovaIssue, Profile, ToJsonOptions } from "@novafile/nova";
 
 await init();
@@ -31,6 +35,19 @@ patch(doc, diff(doc, doc));
 patch(doc, "@patch\n", null);
 validate(doc, "", "canonical");
 revision(doc);
+validatePartial(doc, "");
+const merged: string = merge(doc, doc, "compact");
+
+const key: Uint8Array = generateKey();
+const st: SealStanza = ageWrap(key, "age1…");
+const own: SealStanza = { kind: "aws-kms", params: [["region", "eu-central-1"]], body: new Uint8Array(32), label: "arn:aws:kms:…" };
+const sealed: string = sealWithKey(doc, "", key, [st, own], true);
+const kinds: string[] = stanzas(sealed).map((s) => s.kind);
+const clear: string = unsealWithKey(sealed, "", ageUnwrap(sealed, "AGE-SECRET-KEY-1…"));
+// @ts-expect-error: the key is bytes, not a string
+unsealWithKey(sealed, "", "key");
+// @ts-expect-error: a stanza needs a body
+sealWithKey(doc, "", key, [{ kind: "age" }]);
 
 try {
   revision(doc);

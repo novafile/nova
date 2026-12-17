@@ -562,6 +562,15 @@ fn write(value: &Value, out: &mut String, path: &mut String, warnings: &mut Vec<
             r.insert("$redacted".to_owned(), pseudonym).expect("a new record has no keys");
             write(&Value::Record(r), out, path, warnings, indent);
         }
+        // Sealed values (proposal 0012) keep their ciphertext; the data key's `@seal`
+        // lines are directives, which JSON does not carry.
+        Value::Variant(..) if value.as_sealed().is_some() => {
+            warn("sealed value written as {\"$sealed\": …}; JSON has no @seal lines, so it cannot be unsealed from this output");
+            let ct = base64::engine::general_purpose::STANDARD.encode(value.as_sealed().unwrap_or_default());
+            let mut r = Record::new();
+            r.insert("$sealed".to_owned(), Value::String(ct)).expect("a new record has no keys");
+            write(&Value::Record(r), out, path, warnings, indent);
+        }
         Value::Variant(t, None) => {
             warn("unit variant written as a string");
             quote(t, out);
@@ -578,6 +587,14 @@ fn write(value: &Value, out: &mut String, path: &mut String, warnings: &mut Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sealed values (proposal 0012) become `{"$sealed": "<base64>"}`, with a warning.
+    #[test]
+    fn sealed_values() {
+        let (json, warnings) = to_json_string(&Value::sealed(vec![1, 2, 3]), false);
+        assert_eq!(json, r#"{"$sealed":"AQID"}"#);
+        assert_eq!(warnings.len(), 1);
+    }
 
     /// Redaction placeholders (proposal 0009) become `{"$redacted": …}`.
     #[test]

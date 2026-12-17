@@ -134,3 +134,44 @@ fn binary_round_trip() {
     let e = expect_err(decode(&trailing, None), ErrorKind::Frame, "bytes");
     assert!(e.message.contains("trailing bytes"));
 }
+
+/// A schema with a secret and a typed secret, for the sealing exports (proposal 0012).
+#[cfg(feature = "age")]
+const SEALED_SCHEMA: &str = "@schema demo.test/app@1.0.0\n@root App\nrecord App:\n  name: string\n  token: string @secret\n  pin?: u16 @secret\n";
+
+/// JavaScript seals with a key and an age stanza, finds the key again with its
+/// identity, and gets the typed clear document back, comments kept.
+#[test]
+#[cfg(feature = "age")]
+fn seal_and_unseal_with_age() {
+    use age::secrecy::ExposeSecret as _;
+    use novafile_wasm::{age_unwrap, age_wrap, generate_key, seal_with_key, stanzas, unseal_with_key};
+    let src = "@schema demo.test/app@1.0.0\n# app\nname: demo\ntoken: hunter2\npin: 4711\n";
+    let id = age::x25519::Identity::generate();
+    let identity = format!("# test\n{}\n", id.to_string().expose_secret());
+    let key = generate_key();
+    let st = age_wrap(&key, &id.to_public().to_string()).unwrap();
+    let sealed = seal_with_key(src, SEALED_SCHEMA, &key, Some(vec![st]), false).unwrap();
+    assert!(!sealed.contains("hunter2") && !sealed.contains("4711") && sealed.contains("# app"), "{sealed}");
+    assert_eq!(stanzas(&sealed).unwrap()[0].kind, "age");
+
+    let found = age_unwrap(&sealed, &identity).unwrap();
+    assert_eq!(found, key);
+    let clear = unseal_with_key(&sealed, SEALED_SCHEMA, &found).unwrap();
+    // `render_preserving` sets the body off from the header with one blank line.
+    assert_eq!(clear, "@schema demo.test/app@1.0.0\n# app\n\nname: demo\ntoken: hunter2\npin: 4711\n");
+
+    expect_err(unseal_with_key(&sealed, SEALED_SCHEMA, &generate_key()), ErrorKind::Sealed, "src");
+    expect_err(unseal_with_key(&sealed, SEALED_SCHEMA, &[1, 2]), ErrorKind::Argument, "key");
+    expect_err(age_unwrap(&sealed, "AGE-SECRET-KEY-1"), ErrorKind::Argument, "identity");
+}
+
+/// Layers merge key by key, and a layer validates without its required fields.
+#[test]
+fn layers_merge_and_validate_partially() {
+    use novafile_wasm::{merge, validate_partial};
+    let merged = merge("# base\nname: demo\nport: 80\n", "port: 8080\n", None).unwrap();
+    assert_eq!(merged, "# base\nname: demo\nport: 8080\n");
+    assert_eq!(validate_partial("port: 1\n", SCHEMA, None).unwrap(), "port: 1\n");
+    expect_err(validate_partial("port: x\n", SCHEMA, None), ErrorKind::Invalid, "src");
+}

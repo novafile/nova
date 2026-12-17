@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: CC0-1.0
+# Before sealing: the secrets below are in clear, as in a repository today.
+# `nvf seal app.nova` encrypts the `@secret` values in place; see README.md.
+@schema payments@1.0.0
+
+name: payments
+http:
+  port: 8080
+db:
+  url: "postgres://db.internal:5432/payments"
+  user: payments
+  password: "correct-horse-battery-staple"
+services:
+  - id: stripe
+    endpoint: "https://api.stripe.example"
+    api_token: "sk_test_not_a_real_token"
+  - id: bank
+    endpoint: "https://bank.example/api"
+    api_token: "bank-demo-token"
+    pin: 4711
+on_call:
+  name: Ada Lovelace
+  phone: "+44 20 7946 0000"

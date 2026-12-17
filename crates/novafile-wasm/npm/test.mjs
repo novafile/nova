@@ -1,7 +1,10 @@
 // Smoke test of the packed package: build.sh installs the tarball next to this file and runs it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import init, { decode, diff, encode, format, fromJson, get, isNovaError, patch, revision, toJson, validate } from "@novafile/nova";
+import init, {
+  ageWrap, decode, diff, encode, format, fromJson, generateKey, get, isNovaError, merge, patch, revision,
+  sealWithKey, stanzas, toJson, unsealWithKey, validate,
+} from "@novafile/nova";
 
 const doc = "# fleet\nservices:\n  - id: api\n    replicas: 5\n";
 const schema = "@schema demo@1.0.0\n@root Doc\nrecord Doc:\n  name: string\n  port?: int = 80\n";
@@ -71,4 +74,26 @@ test("errors are NovaErrors with kind, input, position and issues", () => {
 
 test("the WebAssembly file is exported for loaders that need its URL", () => {
   assert.match(import.meta.resolve("@novafile/nova/novafile_wasm_bg.wasm"), /novafile_wasm_bg\.wasm$/);
+});
+
+test("sealed values open with a key from any key service", async () => {
+  await init();
+  const appSchema = "@schema demo.test/app@1.0.0\n@root App\nrecord App:\n  name: string\n  token: string @secret\n";
+  const key = generateKey();
+  // A public age recipient; the native tests cover unwrapping with its identity.
+  const age = ageWrap(key, "age1jysc4hy9723wlcccnq4ytk4snh98kd6jcytf6cag29magmuj2q8sk3qrys");
+  const own = { kind: "test-kms", params: [["key", "k1"], ["v", "2"]], body: key.map((b) => b ^ 7), label: "test" };
+  const sealed = sealWithKey("name: demo\ntoken: hunter2\n", appSchema, key, [age, own]);
+  assert.doesNotMatch(sealed, /hunter2/);
+  assert.deepEqual(stanzas(sealed).map((s) => s.kind), ["age", "test-kms"]);
+  assert.match(sealed, /^@seal test-kms\(key=k1,v=2\) /m);
+  assert.deepEqual(stanzas(sealed)[1].params, own.params);
+  const fromKms = stanzas(sealed)[1].body.map((b) => b ^ 7);
+  assert.match(unsealWithKey(sealed, appSchema, fromKms), /token: hunter2/);
+
+  assert.equal(thrown(() => unsealWithKey(sealed, appSchema, generateKey())).kind, "sealed");
+  assert.equal(thrown(() => sealWithKey("name: a\n", appSchema, key, [{ kind: "age" }])).kind, "argument");
+  const badParam = { kind: "psk", params: [["id", "has space"]], body: new Uint8Array(1) };
+  assert.equal(thrown(() => sealWithKey("name: a\n", appSchema, key, [badParam])).kind, "argument");
+  assert.equal(merge("a: 1\nb: 2\n", "b: 3\n"), "a: 1\nb: 3\n");
 });

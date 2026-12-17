@@ -16,6 +16,7 @@
 //! | [`template`] | `novafile-template` | `template` |
 //! | [`lint`] | `novafile-lint` | `lint` |
 //! | [`schemars`] | `novafile-schemars` | `schemars` |
+//! | [`seal`] | `novafile-seal`: sealed values, age keys | `seal` |
 //!
 //! ```
 //! let v = novafile::text::parse("services:\n  - id: api\n    replicas: 5\n").unwrap();
@@ -48,6 +49,8 @@ pub use novafile_lint as lint;
 pub use novafile_proto as proto;
 #[cfg(feature = "schemars")]
 pub use novafile_schemars as schemars;
+#[cfg(feature = "seal")]
+pub use novafile_seal as seal;
 #[cfg(feature = "serde")]
 pub use novafile_serde as serde;
 #[cfg(feature = "template")]

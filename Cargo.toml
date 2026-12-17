@@ -27,6 +27,7 @@ novafile-serde = { path = "crates/novafile-serde", version = "0.8.3", default-fe
 novafile-facet = { path = "crates/novafile-facet", version = "0.8.3" }
 novafile-formats = { path = "crates/novafile-formats", version = "0.8.3" }
 novafile-proto = { path = "crates/novafile-proto", version = "0.8.3" }
+novafile-seal = { path = "crates/novafile-seal", version = "0.8.3", default-features = false }
 novafile-lint = { path = "crates/novafile-lint", version = "0.8.3" }
 novafile-schemars = { path = "crates/novafile-schemars", version = "0.8.3" }
 base64 = "0.23"
@@ -70,3 +71,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 pedantic = { level = "warn", priority = -1 }
 # Every item gets a doc comment, private ones included.
 missing_docs_in_private_items = "warn"
+
+# Argon2id (`@seal argon2id`) is unusably slow unoptimized: tests and `nvf` debug builds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

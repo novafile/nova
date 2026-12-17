@@ -11,7 +11,15 @@
 //!   classified values, and no values for a document whose schema is not found;
 //! - completion: missing record fields and enum variants / booleans from the schema;
 //! - document-preserving formatting (human profile): comments, blank lines
-//!   and spellings are kept (spec §3).
+//!   and spellings are kept (spec §3);
+//! - sealed values (proposal 0012): hovers name a sealed value's type, the
+//!   `classified-in-clear` lint uses the document's schema, and the custom requests
+//!   of [`seal`] seal, unseal, reseal, set and reveal values for the client. Clients
+//!   that implement the `novafile.sealDocument` and `novafile.setSecret` commands
+//!   say so with the initialization option `{"sealCommands": true}` and get code
+//!   actions for them.
+
+mod seal;
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _, PublishDiagnostics};
@@ -82,6 +90,8 @@ fn serve(mut inbox: impl Iterator<Item = Result<Message, Error>>, mut send: impl
             trigger_characters: Some(vec![":".into(), " ".into()]),
             ..Default::default()
         }),
+        // The sealing requests of `seal`, by version, so clients can tell old servers.
+        experimental: Some(serde_json::json!({ "novaSeal": 1 })),
         ..Default::default()
     };
 
@@ -109,6 +119,12 @@ fn serve(mut inbox: impl Iterator<Item = Result<Message, Error>>, mut send: impl
         disk_schemas: Vec::new(),
         scanned: Vec::new(),
         resolvers: std::cell::RefCell::default(),
+        seal_commands: params
+            .initialization_options
+            .as_ref()
+            .and_then(|o| o.get("sealCommands"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         send: &mut send,
     };
 
@@ -130,6 +146,9 @@ struct Server<'c> {
     /// Catalog resolvers by project catalog file, built on first use: building one
     /// reads every source file. Cleared when a schema or catalog is saved or closed.
     resolvers: std::cell::RefCell<HashMap<PathBuf, std::rc::Rc<novafile_schema::catalog::Resolver>>>,
+    /// Whether the client runs the `novafile.sealDocument` and `novafile.setSecret`
+    /// commands, so code actions may offer them.
+    seal_commands: bool,
     /// Sends a message to the client.
     send: &'c mut dyn FnMut(Message) -> Result<(), Error>,
 }
@@ -315,8 +334,7 @@ impl Server<'_> {
                 return;
             }
 
-            let Ok(rd) = std::fs::read_dir(dir) else { return };
-            for e in rd.flatten() {
+            for e in novafile_schema::catalog::dir_entries(dir) {
                 let p = e.path();
                 let name = e.file_name();
                 let name = name.to_string_lossy();
@@ -532,7 +550,11 @@ impl Server<'_> {
                 .ok()
                 .and_then(|s| novafile_lint::lint_parsed_schema(text, &s, &config).ok())
                 .unwrap_or_default(),
-            Kind::Document => novafile_lint::lint_document(text, &config).unwrap_or_default(),
+            // With the schema, `classified-in-clear` finds secrets stored in clear.
+            Kind::Document => match parse_data(text).ok().flatten().and_then(|p| self.schema_for(&p, uri)) {
+                Some(s) => novafile_lint::lint_document_with_schema(text, &s, &config).unwrap_or_default(),
+                None => novafile_lint::lint_document(text, &config).unwrap_or_default(),
+            },
             Kind::Patch => vec![],
         };
 
@@ -698,6 +720,10 @@ impl Server<'_> {
                 let p: CodeActionParams = serde_json::from_value(req.params).map_err(bad)?;
                 json(self.code_actions(&p.text_document.uri, p.range))
             }
+            m if seal::METHODS.contains(&m) => {
+                let p: seal::Params = serde_json::from_value(req.params).map_err(bad)?;
+                self.seal_request(m, &p).map_err(|e| (lsp_server::ErrorCode::RequestFailed as i32, e))
+            }
             _ => Err((lsp_server::ErrorCode::MethodNotFound as i32, format!("unsupported request {}", req.method))),
         }
     }
@@ -725,7 +751,12 @@ impl Server<'_> {
         let span = p.spans.at(off)?;
         let v = span.path.get(&p.value).ok()?;
         let schema = self.schema_for(&p, uri);
-        let mut md = format!("**`{}`** · {}", span.path, v.kind());
+        let kind = if v.as_sealed().is_some() { "sealed" } else { v.kind() };
+        let mut md = format!("**`{}`** · {kind}", span.path);
+        if v.as_sealed().is_some() {
+            md.push_str("\n\nencrypted in the file (proposal 0012); its type is below");
+        }
+
         match visible(&p, schema.as_ref()) {
             Some(visible) => {
                 // The path fails only below a container that became a placeholder.
@@ -854,8 +885,16 @@ impl Server<'_> {
         Some(children_of(&Src::new(text), &p, visible.as_ref(), &children(&p), &Path::root()))
     }
 
-    /// Quick fixes for the syntax error on the requested lines, such as a table's row count.
+    /// Quick fixes for the syntax error on the requested lines, such as a table's row
+    /// count, and the sealing commands of the client on a classified value.
     fn code_actions(&self, uri: &Uri, at: Range) -> Vec<CodeActionOrCommand> {
+        let mut out = self.seal_actions(uri, at);
+        out.extend(self.syntax_fixes(uri, at));
+        out
+    }
+
+    /// The quick fix for the syntax error on the requested lines, if it has one.
+    fn syntax_fixes(&self, uri: &Uri, at: Range) -> Vec<CodeActionOrCommand> {
         let Some(text) = self.docs.get(uri).filter(|t| kind_of(uri, t) == Kind::Document) else {
             return vec![];
         };
