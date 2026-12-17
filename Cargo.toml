@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 license = "EUPL-1.2 OR MPL-2.0"
 rust-version = "1.95"
@@ -15,20 +15,20 @@ keywords = ["nova", "serialization", "configuration", "schema", "llm"]
 categories = ["encoding", "parser-implementations", "config"]
 
 [workspace.dependencies]
-novafile-value = { path = "crates/novafile-value", version = "0.8.2", default-features = false }
-novafile-binary = { path = "crates/novafile-binary", version = "0.8.2" }
-novafile-text = { path = "crates/novafile-text", version = "0.8.2" }
-novafile-schema = { path = "crates/novafile-schema", version = "0.8.2" }
-novafile-derive = { path = "crates/novafile-derive", version = "0.8.2" }
-novafile-patch = { path = "crates/novafile-patch", version = "0.8.2" }
-novafile-template = { path = "crates/novafile-template", version = "0.8.2" }
-novafile-json = { path = "crates/novafile-json", version = "0.8.2" }
-novafile-serde = { path = "crates/novafile-serde", version = "0.8.2", default-features = false }
-novafile-facet = { path = "crates/novafile-facet", version = "0.8.2" }
-novafile-formats = { path = "crates/novafile-formats", version = "0.8.2" }
-novafile-proto = { path = "crates/novafile-proto", version = "0.8.2" }
-novafile-lint = { path = "crates/novafile-lint", version = "0.8.2" }
-novafile-schemars = { path = "crates/novafile-schemars", version = "0.8.2" }
+novafile-value = { path = "crates/novafile-value", version = "0.8.3", default-features = false }
+novafile-binary = { path = "crates/novafile-binary", version = "0.8.3" }
+novafile-text = { path = "crates/novafile-text", version = "0.8.3" }
+novafile-schema = { path = "crates/novafile-schema", version = "0.8.3" }
+novafile-derive = { path = "crates/novafile-derive", version = "0.8.3" }
+novafile-patch = { path = "crates/novafile-patch", version = "0.8.3" }
+novafile-template = { path = "crates/novafile-template", version = "0.8.3" }
+novafile-json = { path = "crates/novafile-json", version = "0.8.3" }
+novafile-serde = { path = "crates/novafile-serde", version = "0.8.3", default-features = false }
+novafile-facet = { path = "crates/novafile-facet", version = "0.8.3" }
+novafile-formats = { path = "crates/novafile-formats", version = "0.8.3" }
+novafile-proto = { path = "crates/novafile-proto", version = "0.8.3" }
+novafile-lint = { path = "crates/novafile-lint", version = "0.8.3" }
+novafile-schemars = { path = "crates/novafile-schemars", version = "0.8.3" }
 base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 criterion = "0.8"
