@@ -179,14 +179,31 @@ pub fn project_catalog(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().map(|d| d.join(CATALOG_FILE)).find(|p| p.is_file())
 }
 
-/// The platform's user configuration directory.
-fn config_dir() -> Option<PathBuf> {
+/// The platform's user configuration directory: `$XDG_CONFIG_HOME` or `~/.config`,
+/// `%APPDATA%` on Windows.
+#[must_use]
+pub fn config_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(windows) {
         env("APPDATA")
     } else {
         env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config")))
     }
+}
+
+/// The entries of `dir`; none if it cannot be read.
+///
+/// shortcut: under WASI the directory handle is leaked, not closed. VS Code's WASI host
+/// (`ms-vscode.wasm-wasi-core` 1.0.4) fails `closedir` with `EBADF`, which the standard
+/// library turns into a panic that stops the language server. Close it again once the
+/// host is fixed; scans are bounded, so few handles leak.
+#[must_use]
+pub fn dir_entries(dir: &Path) -> Vec<std::fs::DirEntry> {
+    let Ok(mut rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let entries = rd.by_ref().flatten().collect();
+    #[cfg(target_os = "wasi")]
+    std::mem::forget(rd);
+    entries
 }
 
 /// The platform's user cache directory.
@@ -587,8 +604,8 @@ impl Resolver {
         let Some(dir) = self.cache.as_ref().map(|c| c.join(name)) else {
             return Vec::new();
         };
-        let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-        rd.flatten()
+        dir_entries(&dir)
+            .into_iter()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "novs"))
             .filter_map(|p| {
@@ -829,9 +846,8 @@ fn walk(dir: &Path, depth: usize, visited: &mut usize, out: &mut Vec<PathBuf>) {
         return;
     }
 
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries = Vec::new();
-    for e in rd.flatten() {
+    for e in dir_entries(dir) {
         *visited += 1;
         if *visited >= MAX_SOURCE_ENTRIES {
             break;
