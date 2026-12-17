@@ -1288,6 +1288,11 @@ fn references_resolve_on_request() {
     with(&mut c);
     let o = run(c.args(["get", "invalid.nova", ".", "--resolve"]), "");
     assert!(!o.status.success() && !stdout(&o).contains("from-file"), "{o:?}");
+    // So is a document that a fetched value makes invalid.
+    let mut c = command(&d);
+    with(&mut c);
+    let o = run(c.env("API_REPLICAS", "lots").args(["get", "doc.nova", ".", "--resolve"]), "");
+    assert!(!o.status.success() && !stdout(&o).contains("from-file"), "{o:?}");
     std::fs::write(d.join("bare.nova"), "token: @file(\"api-db\")\n").unwrap();
     let mut c = command(&d);
     with(&mut c);

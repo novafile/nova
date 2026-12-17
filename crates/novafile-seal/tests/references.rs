@@ -69,11 +69,10 @@ fn reference_errors_name_the_reference_only() {
     let e = resolve_references(&doc, Some(&s), &mut |_| Err("is not set".into())).unwrap_err();
     assert!(matches!(&e, Error::Reference(m) if m == "@env(\"PORT\") at port: is not set"), "{e}");
 
-    // Text of the wrong type fails resolution, which does not show a classified value.
+    // Text of the wrong type fails, without showing the classified value.
     let pin = novafile_text::parse("port: 1\nservices:\n  - id: api\n    password: x\n    pin: @file(\"pin\")\n").unwrap();
-    let out = resolve_references(&pin, Some(&s), &mut |_| Ok("hunter2".into())).unwrap();
-    let issues = s.resolve(&out).unwrap_err();
-    assert!(issues.iter().all(|i| !i.to_string().contains("hunter2")), "{issues:?}");
+    let e = resolve_references(&pin, Some(&s), &mut |_| Ok("hunter2".into())).unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)) && !e.to_string().contains("hunter2"), "{e}");
 
     let own = novafile_text::parse("note: @env(\"NOVA_IDENTITY\")\nport: 1\nservices: []\n").unwrap();
     let e = resolve_references(&own, Some(&s), &mut |_| Ok("AGE-SECRET-KEY-1X".into())).unwrap_err();
@@ -161,7 +160,7 @@ fn placement_is_checked_before_fetching() {
             Ok("TOPSECRET".into())
         })
         .unwrap_err();
-        assert!(!fetched && matches!(e, Error::Reference(_)), "{text}: {e}");
+        assert!(!fetched && matches!(e, Error::Invalid(_)), "{text}: {e}");
     }
 }
 
