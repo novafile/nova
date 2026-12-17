@@ -193,8 +193,8 @@ fn checked_key(doc: &Document, id: &AgeIdentity, expected: Option<&str>, write: 
     if stanza.kind == novafile_seal::AGE_KIND && !stanza.label.is_empty() && !mine.contains(&stanza.label) {
         return Err(format!(
             "the @seal line your key opens is labelled {}, but your key is {}: someone edited the header",
-            stanza.label,
-            mine.join(", ")
+            stanza.short_label(),
+            mine.iter().map(|m| novafile_seal::short(m)).collect::<Vec<_>>().join(", ")
         ));
     }
 
