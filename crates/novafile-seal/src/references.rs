@@ -159,11 +159,16 @@ pub fn resolve_references(v: &Value, schema: Option<&Schema>, fetch: &mut dyn Fn
     // value no longer shows that it came from a file, and a document that fails later
     // would have read secrets for nothing (or shown them unclassified).
     if let Some(s) = schema {
-        s.validate(v)
-            .map_err(|issues| Error::Reference(issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))?;
+        s.validate(v).map_err(Error::Invalid)?;
     }
 
     walk(&mut out, &mut Vec::new(), schema, fetch)?;
+    // And after: a fetched value that does not fit its type would leave a document whose
+    // values cannot be classified, with the fetched secrets in it.
+    if let Some(s) = schema {
+        s.validate(&out).map_err(Error::Invalid)?;
+    }
+
     Ok(out)
 }
 

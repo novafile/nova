@@ -397,11 +397,14 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
                 _ => Err("is not in the fetched values".to_owned()),
             }
         };
+        let invalid =
+            |issues: &[novafile_schema::Issue]| json!({"error": "invalid", "message": issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")});
         let e = match novafile_seal::resolve_references(&doc, Some(&schema), fetch) {
             Ok(v) => match schema.resolve(&v) {
                 Ok(v) => value_expect(&v),
-                Err(issues) => json!({"error": "invalid", "message": issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")}),
+                Err(issues) => invalid(&issues),
             },
+            Err(novafile_seal::Error::Invalid(issues)) => invalid(&issues),
             Err(e) => json!({"error": "reference", "message": e.to_string()}),
         };
 

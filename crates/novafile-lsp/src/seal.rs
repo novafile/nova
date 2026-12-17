@@ -114,20 +114,21 @@ impl Server<'_> {
 
         let id = p.identity()?;
         let ids = [&id as &dyn Identity];
-        let required = novafile_seal::parse_recipients(p.recipients.as_deref().unwrap_or_default()).map_err(|e| format!("recipients file: {e}"))?;
-        let mut recipients = id.recipients();
-        for r in &required {
-            if !recipients.iter().any(|m| m.to_string() == r.to_string()) {
-                recipients.push(r.clone());
-            }
-        }
-
-        let rs: Vec<&dyn Recipient> = recipients.iter().map(|r| r as &dyn Recipient).collect();
         let err = |e: novafile_seal::Error| e.to_string();
         // The key to write under: the document's (checked) with the required recipients it
         // lacks added, as `nvf seal` does, or a new one for the user and those recipients.
+        // Only writes read the recipients file, so a bad one never stops a read.
         let write_key = || -> Result<(DataKey, Vec<Stanza>), String> {
+            let required = novafile_seal::parse_recipients(p.recipients.as_deref().unwrap_or_default()).map_err(|e| format!("recipients file: {e}"))?;
             if !doc.is_sealed() {
+                let mut recipients = id.recipients();
+                for r in &required {
+                    if !recipients.iter().any(|m| m.to_string() == r.to_string()) {
+                        recipients.push(r.clone());
+                    }
+                }
+
+                let rs: Vec<&dyn Recipient> = recipients.iter().map(|r| r as &dyn Recipient).collect();
                 return doc.key_or_new(&ids, &rs).map_err(err);
             }
 
