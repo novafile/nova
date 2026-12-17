@@ -20,14 +20,44 @@ const IDENTITY_ENV: &str = "NOVA_IDENTITY";
 /// The environment variable holding the passphrase of `@seal argon2id(…)` lines.
 const PASSPHRASE_ENV: &str = "NOVA_PASSPHRASE";
 
-/// The passphrase from `NOVA_PASSPHRASE`. Agents get it too: the environment is the
-/// host's to configure, as with `NOVA_IDENTITY`.
+/// The environment variables naming a file that holds the passphrase, as container
+/// platforms mount secrets; `_PATH` is another name for `_FILE`.
+const PASSPHRASE_FILE_ENVS: [&str; 2] = ["NOVA_PASSPHRASE_FILE", "NOVA_PASSPHRASE_PATH"];
+
+/// How messages name the ways to give the passphrase.
+const PASSPHRASE_HINT: &str = "NOVA_PASSPHRASE (or NOVA_PASSPHRASE_FILE)";
+
+/// The passphrase from `NOVA_PASSPHRASE`, or from the file `NOVA_PASSPHRASE_FILE` (or
+/// `NOVA_PASSPHRASE_PATH`) names, without one trailing newline. Agents get it too: the
+/// environment is the host's to configure, as with `NOVA_IDENTITY`.
 fn passphrase() -> R<Option<PassphraseKey>> {
-    let Some(v) = std::env::var_os(PASSPHRASE_ENV).filter(|v| !v.is_empty()) else {
+    let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(|v| (k.to_owned(), v));
+    let given: Vec<(String, std::ffi::OsString)> = std::iter::once(PASSPHRASE_ENV).chain(PASSPHRASE_FILE_ENVS).filter_map(set).collect();
+    let Some((name, v)) = given.first() else {
         return Ok(None);
     };
-    let v = v.to_str().ok_or(format!("{PASSPHRASE_ENV} is not UTF-8"))?;
-    PassphraseKey::new(v).map(Some).map_err(|e| e.to_string().into())
+
+    if given.len() > 1 {
+        let names: Vec<&str> = given.iter().map(|(k, _)| k.as_str()).collect();
+        return Err(format!("{} are all set; set only one", names.join(" and ")).into());
+    }
+
+    let text = if name == PASSPHRASE_ENV {
+        v.to_str().ok_or(format!("{PASSPHRASE_ENV} is not UTF-8"))?.to_owned()
+    } else {
+        // Never repeat the content in a message: it is the passphrase.
+        let mut t = std::fs::read_to_string(v).map_err(|e| format!("{name}: cannot read the file it names ({})", e.kind()))?;
+        if t.ends_with('\n') {
+            t.pop();
+            if t.ends_with('\r') {
+                t.pop();
+            }
+        }
+
+        t
+    };
+
+    PassphraseKey::new(&text).map(Some).map_err(|e| e.to_string().into())
 }
 
 /// The user's age identities: `NOVA_IDENTITY`, else `nova/identities` in the user's
@@ -169,7 +199,7 @@ fn data_key(stanzas: &[Stanza], file: &Path, agent: bool, use_: Use) -> R<DataKe
             format!("{}: {AGENT_REFUSAL}", file.display())
         } else {
             format!(
-                "{}: the document is sealed; set {IDENTITY_ENV} to an age identity (or put one in ~/.config/nova/identities, see `nvf keygen`), or {PASSPHRASE_ENV} for a passphrase",
+                "{}: the document is sealed; set {IDENTITY_ENV} to an age identity (or put one in ~/.config/nova/identities, see `nvf keygen`), or {PASSPHRASE_HINT} for a passphrase",
                 file.display()
             )
         }
@@ -348,7 +378,7 @@ fn clear_places(v: &Value, schema: &Schema, personal: bool) -> R<Vec<String>> {
 fn recipients(given: &[String], passphrase: bool, agent: bool) -> R<Vec<Box<dyn Recipient>>> {
     let mut out: Vec<Box<dyn Recipient>> = Vec::new();
     if passphrase {
-        let pass = self::passphrase()?.ok_or(format!("--passphrase needs {PASSPHRASE_ENV}"))?;
+        let pass = self::passphrase()?.ok_or(format!("--passphrase needs {PASSPHRASE_HINT}"))?;
         out.push(Box::new(pass));
     }
 
@@ -364,7 +394,7 @@ fn recipients(given: &[String], passphrase: bool, agent: bool) -> R<Vec<Box<dyn 
         return Err(AGENT_REFUSAL.into());
     } else if out.is_empty() && required.is_empty() {
         return Err(format!(
-            "no recipient: pass --recipient age1…, or set {IDENTITY_ENV} (or ~/.config/nova/identities) to seal for your own key (`nvf keygen` makes one), or --passphrase with {PASSPHRASE_ENV}"
+            "no recipient: pass --recipient age1…, or set {IDENTITY_ENV} (or ~/.config/nova/identities) to seal for your own key (`nvf keygen` makes one), or --passphrase with {PASSPHRASE_HINT}"
         )
         .into());
     }
@@ -443,6 +473,39 @@ pub(crate) fn missing_required(stanzas: &[Stanza]) -> R<Vec<String>> {
     let (required, _) = required()?;
     let labels: Vec<&str> = stanzas.iter().filter(|s| s.kind == novafile_seal::AGE_KIND).map(|s| s.label.as_str()).collect();
     Ok(required.iter().map(ToString::to_string).filter(|r| !labels.contains(&r.as_str())).collect())
+}
+
+/// `l` with its `@file` and `@env` references fetched (proposal 0013), for `--resolve`:
+/// files under `NOVA_SECRETS_DIR`, variables from the environment. Agents do not fetch:
+/// a reference may name a secret the document does not hold.
+pub(crate) fn fetched(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: bool) -> R<Loaded> {
+    if agent {
+        return Err("agents do not fetch @file and @env values, which may be secrets; leave --resolve to the user".into());
+    }
+
+    let dir = std::env::var_os("NOVA_SECRETS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let sources = novafile_seal::Sources {
+        secrets_dir: dir.as_deref(),
+        environment: true,
+        ..novafile_seal::Sources::default()
+    };
+    // The document's own schema types the fetched text; without one it stays text.
+    let found;
+    let schema = match schema {
+        Some(s) => Some(s),
+        None => match l.directives.iter().find(|(n, _)| n == "schema").map(|(_, r)| r.as_str()) {
+            Some(r) => {
+                found = lookup(r, &[], start_of(file), false).ok().map(|(s, _)| s);
+                found.as_ref()
+            }
+            None => None,
+        },
+    };
+    let value = novafile_seal::resolve_references(&l.value, schema, &mut |r| sources.fetch(r)).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(Loaded {
+        directives: l.directives.clone(),
+        value,
+    })
 }
 
 /// Lint findings for a sealed document `src` that lacks recipients of the recipients file.
@@ -557,7 +620,7 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
         let keep_pass = keep && o.stanzas.iter().any(|s| s.kind == novafile_seal::ARGON2ID_KIND);
         if keep_pass && self::passphrase()?.is_none() {
             return Err(format!(
-                "{}: the header has a passphrase @seal line; set {PASSPHRASE_ENV} to keep it, or name the recipients with --recipient to drop it",
+                "{}: the header has a passphrase @seal line; set {PASSPHRASE_HINT} to keep it, or name the recipients with --recipient to drop it",
                 file.display()
             )
             .into());
@@ -589,7 +652,7 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
         if !fresh.is_empty() {
             stanzas.extend(wrap(&key, &recipients(&fresh, new_pass, agent)?)?);
         } else if new_pass {
-            let pass = self::passphrase()?.ok_or(format!("--passphrase needs {PASSPHRASE_ENV}"))?;
+            let pass = self::passphrase()?.ok_or(format!("--passphrase needs {PASSPHRASE_HINT}"))?;
             stanzas.extend(wrap(&key, &[Box::new(pass) as Box<dyn Recipient>])?);
         }
 

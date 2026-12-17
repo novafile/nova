@@ -3,7 +3,7 @@
 use crate::model::{Class, Constraints, Def, Num, RecordDef, Schema, TypeKind, TypeRef, VariantDef};
 use base64::Engine;
 use novafile_text::{Path, Segment};
-use novafile_value::{Decimal, Duration, Rational, Record, Timestamp, Value};
+use novafile_value::{Decimal, Duration, Rational, Record, Reference, Timestamp, Value};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -169,6 +169,21 @@ impl<'s> Ctx<'s> {
             return v;
         }
 
+        // A reference (proposal 0013) stands for a value fetched at load time, which is
+        // checked then. `@env` may stand anywhere; `@file`, like a sealed value, only for
+        // a classified type, and a union that is not classified gives it to its first
+        // classified member.
+        if let Some(r) = v.as_reference() {
+            let file = matches!(r, Reference::File(_));
+            if !file || self.inside.is_some() || !matches!(self.schema.deref(t).0.kind, TypeKind::Union(_)) {
+                if file && self.inside.is_none() {
+                    self.issue(FILE_UNCLASSIFIED);
+                }
+
+                return v;
+            }
+        }
+
         if matches!(v, Value::Null) && (t.nullable || matches!(t.kind, TypeKind::Null | TypeKind::Any)) {
             return v;
         }
@@ -245,6 +260,11 @@ impl<'s> Ctx<'s> {
 
         if v.as_sealed().is_some() {
             self.issue(SEALED_UNCLASSIFIED);
+            return v;
+        }
+
+        if v.as_reference().is_some() {
+            self.issue(FILE_UNCLASSIFIED);
             return v;
         }
 
@@ -407,6 +427,10 @@ impl<'s> Ctx<'s> {
             (TypeKind::Duration, Value::String(s)) => self.lexical(s, "duration", |s| Duration::parse(s).map(Value::Duration)),
             (TypeKind::List(et), Value::List(items)) => Value::List(self.elements(items, et)),
             (TypeKind::Set(et), Value::Set(items) | Value::List(items)) => {
+                if items.iter().any(Value::contains_references) {
+                    self.issue(REFERENCE_KEY);
+                }
+
                 let cmark = self.classes.len();
                 let items = self.elements(items, et);
                 match Value::set(items.clone()) {
@@ -513,6 +537,10 @@ impl<'s> Ctx<'s> {
     /// since a path cannot point at a key or into one (`m[1]` would name the
     /// entry whose key is 1), and say that a key failed.
     fn key(&mut self, k: Value, kt: &'s TypeRef) -> Value {
+        if k.contains_references() {
+            self.issue(REFERENCE_KEY);
+        }
+
         let mark = self.issues.len();
         let k = self.check(k, kt);
         for is in &mut self.issues[mark..] {
@@ -555,6 +583,17 @@ impl<'s> Ctx<'s> {
                 r
             })
             .collect();
+
+        // References in @key fields would change the element's identity at load time.
+        for (i, v) in out.iter().enumerate() {
+            if let Some(rec) = v.as_record()
+                && keys.iter().any(|k| rec.get(k).is_some_and(Value::contains_references))
+            {
+                self.path.push(index_segment(i));
+                self.issue(REFERENCE_KEY);
+                self.path.pop();
+            }
+        }
 
         // @key uniqueness (spec §6.2), across union members too.
         if !keys.is_empty() {
@@ -761,6 +800,12 @@ impl<'s> Ctx<'s> {
         }
     }
 }
+
+/// The issue of an `@file` reference where no type is classified (proposal 0013).
+const FILE_UNCLASSIFIED: &str = "@file reference in a position whose type is not classified; use @env, or mark the field @secret";
+
+/// The issue of a reference where a value identifies an element (proposal 0013).
+const REFERENCE_KEY: &str = "@file and @env references cannot be map keys, set elements or @key fields";
 
 /// The issue of a sealed value where no type is classified (proposal 0012).
 const SEALED_UNCLASSIFIED: &str = "sealed value in a position whose type is not classified";

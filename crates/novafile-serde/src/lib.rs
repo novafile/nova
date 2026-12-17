@@ -152,16 +152,35 @@ pub fn from_str_with_schema_unseal<T: DeserializeOwned>(
     schema: &novafile_schema::Schema,
     identities: &[&dyn novafile_seal::Identity],
 ) -> Result<T, Error> {
-    from_value(resolved_with(s, schema, novafile_schema::Schema::resolve, |doc, v| {
-        let stanzas = novafile_seal::stanzas(&doc.directives).map_err(|e| Error::new(e.to_string()))?;
-        // With `@seal` lines and no sealed value left, every secret may have been replaced
-        // by someone without the key: unsealing checks, so it runs.
-        if stanzas.is_empty() && !v.contains_sealed() {
-            return Ok(v);
-        }
+    let sources = novafile_seal::Sources {
+        identities,
+        ..novafile_seal::Sources::default()
+    };
+    from_str_with_sources(s, schema, &sources)
+}
 
-        let opened = novafile_seal::unwrap_key(&stanzas, identities).and_then(|key| novafile_seal::unseal(&v, schema, &key));
-        opened.map_err(|e| Error::new(e.to_string()))
+/// Deserialize a document whose values may be sealed (proposal 0012) or fetched from
+/// outside it with `@file` and `@env` (proposal 0013): `sources` names the identities,
+/// the secrets directory and whether the environment is read. Nothing else is fetched.
+///
+/// ```ignore
+/// let id = novafile_seal::AgeIdentity::parse(&std::env::var("NOVA_IDENTITY")?)?;
+/// let sources = novafile_seal::Sources {
+///     identities: &[&id],
+///     secrets_dir: Some(std::path::Path::new("/var/run/secrets/app")),
+///     environment: true,
+/// };
+/// let config: Config = from_str_with_sources(&text, &schema, &sources)?;
+/// ```
+///
+/// # Errors
+///
+/// As [`from_str_with_schema_unseal`], and if a reference cannot be fetched or its
+/// text is not a value of the type at its place.
+#[cfg(feature = "seal")]
+pub fn from_str_with_sources<T: DeserializeOwned>(s: &str, schema: &novafile_schema::Schema, sources: &novafile_seal::Sources<'_>) -> Result<T, Error> {
+    from_value(resolved_with(s, schema, novafile_schema::Schema::resolve, |doc, v| {
+        sources.open(&doc.directives, v, schema).map_err(|e| Error::new(e.to_string()))
     })?)
 }
 
@@ -174,7 +193,15 @@ pub fn from_str_with_schema_unseal<T: DeserializeOwned>(
 /// `schema`, or `resolve` reports issues (joined into one message).
 #[cfg(feature = "schema")]
 fn resolved(s: &str, schema: &novafile_schema::Schema, resolve: ResolveFn) -> Result<novafile_value::Value, Error> {
-    resolved_with(s, schema, resolve, |_, v| Ok(v))
+    resolved_with(s, schema, resolve, |_, v| {
+        if v.contains_references() {
+            return Err(Error::new(
+                "the document has @file or @env references, which this loader does not fetch; load it with from_str_with_sources",
+            ));
+        }
+
+        Ok(v)
+    })
 }
 
 /// [`resolved`], with `open` applied to the stored value before resolution: the

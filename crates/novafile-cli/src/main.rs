@@ -519,6 +519,10 @@ struct Classified {
     /// document is not valid against it. Then no value is redacted.
     #[arg(long)]
     no_schema: bool,
+    /// Fetch `@file` values from `NOVA_SECRETS_DIR` and `@env` values from the
+    /// environment (proposal 0013); classified ones are still redacted without --reveal.
+    #[arg(long)]
+    resolve: bool,
 }
 
 /// CLI error: a miette report, so diagnostics with source spans render nicely.
@@ -976,6 +980,16 @@ fn render_with(l: &Loaded, f: Format, strict: bool, schema: Option<&Schema>) -> 
         eprintln!("warning: {what}");
     }
 
+    // Other formats have no @file/@env literals (proposal 0013): they keep the references as objects.
+    if !matches!(f, Format::Nova | Format::Compact | Format::Canonical | Format::Binary | Format::BinaryCanonical) && l.value.contains_references() {
+        let what = "@file and @env references are written as objects that other tools do not fetch; pass --resolve to write their values";
+        if strict {
+            return Err(what.into());
+        }
+
+        eprintln!("warning: {what}");
+    }
+
     Ok(match f {
         Format::Nova => text(Profile::Human),
         Format::Compact => text(Profile::Compact),
@@ -1212,7 +1226,7 @@ impl View {
 /// the document is not valid against it, agent mode fails, so that a missing schema does not
 /// quietly send values to an agent; `--no-schema` continues there, and `--reveal` needs no schema.
 /// Outside agent mode this prints a warning and shows the values.
-fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, agent: bool) -> R<View> {
+fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, resolve: bool, agent: bool) -> R<View> {
     // Revealing opens sealed values (proposal 0012), if there is a key for them. A
     // document with `@seal` lines counts even when no value is sealed: someone may have
     // replaced them all with clear ones, which unsealing refuses.
@@ -1225,7 +1239,14 @@ fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_sc
         },
     };
 
-    let mut v = view_of(opened.as_ref().unwrap_or(l), file, schema, reveal, no_schema, agent)?;
+    let opened = opened.as_ref().unwrap_or(l);
+    let fetched = if resolve && opened.value.contains_references() {
+        Some(seal::fetched(opened, file, schema, agent)?)
+    } else {
+        None
+    };
+
+    let mut v = view_of(fetched.as_ref().unwrap_or(opened), file, schema, reveal, no_schema, agent)?;
     v.no_key = no_key;
     Ok(v)
 }
@@ -1557,6 +1578,10 @@ fn run(cli: Cli) -> R<ExitCode> {
             format,
         } => return lint(&files, case, allow, fix, &format),
         Cmd::Fmt { file, to, write, classified } => {
+            if classified.resolve && matches!(to, Format::Nova | Format::Canonical | Format::Compact) {
+                return Err("nvf fmt keeps @file and @env references in NOVA text; print fetched values with `nvf get FILE --resolve`".into());
+            }
+
             // NOVA text keeps its comments, blank lines and spellings (spec §3).
             let profile = match to {
                 Format::Nova => Some(Profile::Human),
@@ -1624,7 +1649,7 @@ fn run(cli: Cli) -> R<ExitCode> {
                 _ => {
                     let reveal = reveal_mode(classified.reveal.as_deref())?;
                     let l = decode(&file, input.clone(), InputFormat::Auto, None, false)?;
-                    let v = view(&l, &file, None, &reveal, classified.no_schema, agent)?;
+                    let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
                     v.check_unsealed(&v.value)?;
                     if v.hidden > 0 && refuses_placeholders(to) {
                         return Err(format!(
@@ -1660,7 +1685,7 @@ fn run(cli: Cli) -> R<ExitCode> {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let s = schema.as_deref().map(load_schema).transpose()?;
             let l = load_with(&file, from, s.as_ref(), strict)?;
-            let v = view(&l, &file, s.as_ref(), &reveal, classified.no_schema, agent)?;
+            let v = view(&l, &file, s.as_ref(), &reveal, classified.no_schema, classified.resolve, agent)?;
             v.check_unsealed(&v.value)?;
             let name = to.to_possible_value().map(|v| v.get_name().to_owned()).unwrap_or_default();
             if v.hidden > 0 && refuses_placeholders(to) {
@@ -1686,7 +1711,7 @@ fn run(cli: Cli) -> R<ExitCode> {
         Cmd::Hash { file, classified } => {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let l = load(&file)?;
-            let v = view(&l, &file, None, &reveal, classified.no_schema, agent)?;
+            let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
             let rev = revision(&l.value);
             if v.hidden > 0 && v.key.is_none() {
                 return Err("classified values are hidden and there is no redaction key for a stable token; set NOVA_REDACT_KEY, or pass --reveal".into());
@@ -1781,7 +1806,7 @@ fn run(cli: Cli) -> R<ExitCode> {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let l = load_as(&file, from)?;
             // The query runs on the redacted view, so a filter cannot test a hidden value.
-            let v = view(&l, &file, None, &reveal, classified.no_schema, agent)?;
+            let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
             let mut r = novafile_patch::get(&v.value, &path)?;
             v.check_unsealed(&r.value)?;
             // The revision is always that of the stored document, never of the view.
@@ -1998,8 +2023,8 @@ fn run(cli: Cli) -> R<ExitCode> {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let (la, lb) = (load(&a)?, load(&b)?);
             let (va, vb) = (
-                view(&la, &a, None, &reveal, classified.no_schema, agent)?,
-                view(&lb, &b, None, &reveal, classified.no_schema, agent)?,
+                view(&la, &a, None, &reveal, classified.no_schema, classified.resolve, agent)?,
+                view(&lb, &b, None, &reveal, classified.no_schema, classified.resolve, agent)?,
             );
             va.check_unsealed(&va.value)?;
             vb.check_unsealed(&vb.value)?;
@@ -2103,7 +2128,7 @@ fn run(cli: Cli) -> R<ExitCode> {
         Cmd::Stats { file, classified } => {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let stored = load(&file)?;
-            let l = view(&stored, &file, None, &reveal, classified.no_schema, agent)?;
+            let l = view(&stored, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
             l.check_unsealed(&l.value)?;
             let c = HeuristicCounter;
             println!("{:<18} {:>9} {:>9}", "representation", "bytes", "~tokens");

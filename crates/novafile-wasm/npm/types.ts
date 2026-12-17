@@ -2,7 +2,7 @@
 // against the installed tarball. It is never executed. Each @ts-expect-error must stay an error.
 import init, {
   ageUnwrap, ageWrap, decode, diff, encode, format, fromJson, generateKey, get, isNovaError, merge, patch, revision,
-  sealWithKey, stanzas, toJson, unsealWithKey, validate, validatePartial,
+  references, resolveReferences, sealWithKey, stanzas, toJson, unsealWithKey, validate, validatePartial,
 } from "@novafile/nova";
 import type { SealStanza } from "@novafile/nova";
 import type { EncodeOptions, NovaError, NovaErrorKind, NovaIssue, Profile, ToJsonOptions } from "@novafile/nova";
@@ -46,6 +46,10 @@ const kinds: string[] = stanzas(sealed).map((s) => s.kind);
 const clear: string = unsealWithKey(sealed, "", ageUnwrap(sealed, "AGE-SECRET-KEY-1…"));
 // @ts-expect-error: the key is bytes, not a string
 unsealWithKey(sealed, "", "key");
+const refs: string[] = references(doc);
+const resolved: string = resolveReferences(doc, "", { "env:PORT": "8080" });
+// @ts-expect-error: fetched values are strings
+resolveReferences(doc, "", { "env:PORT": 8080 });
 // @ts-expect-error: a stanza needs a body
 sealWithKey(doc, "", key, [{ kind: "age" }]);
 

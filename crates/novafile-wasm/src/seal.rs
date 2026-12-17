@@ -161,6 +161,65 @@ pub fn unseal_with_key(src: &str, schema: &str, key: &[u8]) -> R<String> {
     novafile_text::render_preserving(&header, &clear, novafile_text::Profile::Human).map_err(|e| Error::parse("src", &e))
 }
 
+/// The key a reference has in [`references`] and in the object [`resolve_references`]
+/// takes: `env:NAME` or `file:PATH`.
+fn reference_key(r: novafile_value::Reference<'_>) -> String {
+    match r {
+        novafile_value::Reference::Env(n) => format!("env:{n}"),
+        novafile_value::Reference::File(p) => format!("file:{p}"),
+    }
+}
+
+/// The `@env` and `@file` references of `src` (proposal 0013), each once, as
+/// `env:NAME` and `file:PATH`: fetch these, then pass them to [`resolve_references`].
+///
+/// # Errors
+///
+/// Returns an error if `src` does not parse.
+#[wasm_bindgen]
+pub fn references(src: &str) -> R<Vec<String>> {
+    let doc = novafile_text::parse_document(src).map_err(|e| Error::parse("src", &e))?;
+    let value = doc.value().map_err(|e| Error::parse("src", &e))?;
+    let mut out: Vec<String> = Vec::new();
+    // Fetching nothing visits every reference; the result is not used.
+    let _ = novafile_seal::resolve_references(&value, None, &mut |r| {
+        let k = reference_key(r);
+        if !out.contains(&k) {
+            out.push(k);
+        }
+
+        Ok(String::new())
+    });
+    Ok(out)
+}
+
+/// The document `src` with each `@env` and `@file` reference replaced by its text in
+/// `fetched`, an object from `env:NAME` and `file:PATH` keys (see [`references`]) to
+/// strings, typed by `schema` and checked against it. A file's or variable's one
+/// trailing newline is dropped. Your code reads the environment and the files: this call
+/// does no I/O.
+///
+/// # Errors
+///
+/// Returns an error if `src` or `schema` does not parse, a reference is missing from
+/// `fetched` or names one of nova's own keys, or the result does not conform.
+#[wasm_bindgen(js_name = resolveReferences)]
+pub fn resolve_references(src: &str, schema: &str, #[wasm_bindgen(unchecked_param_type = "Record<string, string>")] fetched: &JsValue) -> R<String> {
+    let (_, schema, value) = open(src, schema)?;
+    let out = novafile_seal::resolve_references(&value, Some(&schema), &mut |r| {
+        Reflect::get(fetched, &reference_key(r).into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .ok_or_else(|| "is not in the fetched values".to_owned())
+    })
+    .map_err(|e| match e {
+        novafile_seal::Error::Reference(m) => Error::new(ErrorKind::Argument, "fetched", m),
+        e => Error::seal("src", e),
+    })?;
+    schema.resolve(&out).map_err(|i| Error::invalid("src", &i))?;
+    novafile_text::render_preserving(src, &out, novafile_text::Profile::Human).map_err(|e| Error::parse("src", &e))
+}
+
 /// The document `src` with every `@secret` value that is still in clear sealed under
 /// `key`, and with `personal` every `@personal` value too. Sealed values are kept as
 /// they are. `stanzas` become the document's `@seal` lines; without them the

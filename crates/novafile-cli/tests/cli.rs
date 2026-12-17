@@ -1188,3 +1188,68 @@ fn required_recipients_are_added_and_linted() {
         "{o:?}"
     );
 }
+
+/// `--resolve` fetches `@file` values from `NOVA_SECRETS_DIR` and `@env` values from the
+/// environment, typed by the schema, and still redacts classified ones without
+/// `--reveal`; agents do not fetch; other formats warn that references stay objects.
+#[test]
+fn references_resolve_on_request() {
+    let d = classified("refs");
+    std::fs::create_dir_all(d.join("run/secrets")).unwrap();
+    std::fs::write(d.join("run/secrets/api-db"), "postgres://u:from-file@db/x\n").unwrap();
+    let doc = DOC
+        .replace("db_url: \"postgres://u:pw@db/x\"", "db_url: @file(\"api-db\")")
+        .replace("replicas: 3", "replicas: @env(\"API_REPLICAS\")");
+    std::fs::write(d.join("doc.nova"), &doc).unwrap();
+    assert!(nvf(&d, &["validate", "doc.nova"], "").status.success());
+
+    let with = |c: &mut Command| {
+        c.env("NOVA_SECRETS_DIR", d.join("run/secrets")).env("API_REPLICAS", "5");
+    };
+    let mut c = command(&d);
+    with(&mut c);
+    let o = run(c.args(["get", "doc.nova", "services[id=api]", "--resolve"]), "");
+    let out = stdout(&o);
+    assert!(
+        o.status.success() && out.contains("replicas: 5") && !out.contains("from-file") && out.contains("@redacted"),
+        "{o:?}"
+    );
+    let mut c = command(&d);
+    with(&mut c);
+    let o = run(c.args(["get", "doc.nova", "services[id=api].db_url", "--resolve", "--reveal", "-r"]), "");
+    assert_eq!(stdout(&o).trim(), "postgres://u:from-file@db/x", "{o:?}");
+
+    // Without --resolve the references show as written; agents do not fetch.
+    let o = nvf(&d, &["get", "doc.nova", "services[id=api].replicas"], "");
+    assert!(stdout(&o).contains("@env(\"API_REPLICAS\")"), "{o:?}");
+    let mut c = command(&d);
+    with(&mut c);
+    let o = run(c.env("NOVA_AGENT", "on").args(["get", "doc.nova", "services", "--resolve"]), "");
+    assert!(!o.status.success() && stderr(&o).contains("agents do not fetch"), "{o:?}");
+    let o = nvf(&d, &["convert", "doc.nova", "--to", "json"], "");
+    assert!(stderr(&o).contains("--resolve"), "{o:?}");
+}
+
+/// `NOVA_PASSPHRASE_FILE` (or `_PATH`) reads the passphrase from a mounted file.
+#[test]
+fn passphrase_comes_from_a_file() {
+    let d = classified("pass-file");
+    std::fs::write(d.join("pass"), "correct horse battery staple\n").unwrap();
+    let o = run(
+        command(&d)
+            .env("NOVA_PASSPHRASE_FILE", d.join("pass"))
+            .args(["seal", "doc.nova", "--passphrase"]),
+        "",
+    );
+    assert!(o.status.success(), "{o:?}");
+    let o = run(command(&d).env("NOVA_PASSPHRASE_PATH", d.join("pass")).args(["unseal", "doc.nova"]), "");
+    assert!(o.status.success() && stdout(&o).contains("toor"), "{o:?}");
+    let o = run(
+        command(&d)
+            .env("NOVA_PASSPHRASE", "x")
+            .env("NOVA_PASSPHRASE_FILE", d.join("pass"))
+            .args(["unseal", "doc.nova"]),
+        "",
+    );
+    assert!(!o.status.success() && stderr(&o).contains("set only one"), "{o:?}");
+}
