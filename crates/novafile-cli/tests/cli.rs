@@ -840,7 +840,7 @@ fn agents_unseal_only_with_a_host_identity() {
     std::fs::write(d.join(".config/nova/identities"), test_identity()).unwrap();
     let human = nvf(&d, &["unseal", "doc.nova"], "");
     assert!(human.status.success(), "{human:?}");
-    for args in [&["unseal", "doc.nova"][..], &["get", "doc.nova", "--reveal", "all"]] {
+    for args in [&["unseal", "doc.nova"][..], &["get", "doc.nova", "services", "--reveal"]] {
         let agent = run(command(&d).env("NOVA_AGENT", "on").args(args), "");
         let err = stderr(&agent);
         // Refused, and without directions to a key.
@@ -1071,4 +1071,32 @@ fn sealed_documents_stay_whole() {
     let o = nvf_with_key(&d, &["seal", "doc.nova"], "");
     assert!(!o.status.success() && stderr(&o).contains("no @seal line"), "{o:?}");
     assert_eq!(std::fs::read_to_string(d.join("doc.nova")).unwrap(), stripped);
+}
+
+/// `--reveal` without a key fails only when the output would show a sealed value; with
+/// the key, a document whose sealed values were all replaced by clear ones is refused.
+#[test]
+fn reveal_fails_only_on_sealed_output() {
+    let d = classified("reveal-output");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let o = nvf(&d, &["get", "doc.nova", "services[id=api].replicas", "--reveal", "--bare"], "");
+    assert!(o.status.success() && stdout(&o).trim() == "3", "{o:?}");
+    let o = nvf(&d, &["get", "doc.nova", "services[id=api].owner", "--reveal=personal", "--bare", "-r"], "");
+    assert!(o.status.success() && stdout(&o).contains("ada@example.org"), "{o:?}");
+    let o = nvf(&d, &["get", "doc.nova", "services[id=api].pin", "--reveal", "--bare"], "");
+    assert!(!o.status.success() && !stdout(&o).contains("@sealed"), "{o:?}");
+
+    // Every sealed value replaced: no @sealed left, but the @seal lines remain.
+    let sealed = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    let forged: String = sealed
+        .lines()
+        .map(|l| match l.find("@sealed(") {
+            Some(at) => format!("{}\"forged\"\n", &l[..at]),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    assert!(!forged.contains("@sealed(") && forged.contains("@seal age"), "{forged}");
+    std::fs::write(d.join("doc.nova"), forged).unwrap();
+    let o = nvf_with_key(&d, &["get", "doc.nova", "services[id=web].db_url", "--reveal", "--bare"], "");
+    assert!(!o.status.success() && !stdout(&o).contains("forged"), "{o:?}");
 }

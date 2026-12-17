@@ -153,13 +153,14 @@ pub fn from_str_with_schema_unseal<T: DeserializeOwned>(
     identities: &[&dyn novafile_seal::Identity],
 ) -> Result<T, Error> {
     from_value(resolved_with(s, schema, novafile_schema::Schema::resolve, |doc, v| {
-        if !v.contains_sealed() {
+        let stanzas = novafile_seal::stanzas(&doc.directives).map_err(|e| Error::new(e.to_string()))?;
+        // With `@seal` lines and no sealed value left, every secret may have been replaced
+        // by someone without the key: unsealing checks, so it runs.
+        if stanzas.is_empty() && !v.contains_sealed() {
             return Ok(v);
         }
 
-        let opened = novafile_seal::stanzas(&doc.directives)
-            .and_then(|st| novafile_seal::unwrap_key(&st, identities))
-            .and_then(|key| novafile_seal::unseal(&v, schema, &key));
+        let opened = novafile_seal::unwrap_key(&stanzas, identities).and_then(|key| novafile_seal::unseal(&v, schema, &key));
         opened.map_err(|e| Error::new(e.to_string()))
     })?)
 }

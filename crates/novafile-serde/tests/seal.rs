@@ -35,4 +35,13 @@ fn sealed_document_deserializes_typed() {
         }
     );
     assert!(novafile_serde::from_str_with_schema_unseal::<App>(&text, &schema, &[]).is_err());
+
+    // The only sealed value replaced by a clear one: the @seal line still says sealed.
+    let forged: String = text
+        .lines()
+        .map(|l| if l.starts_with("pin:") { "pin: 1\n".to_owned() } else { format!("{l}\n") })
+        .collect();
+    assert!(!forged.contains("@sealed("));
+    let e = novafile_serde::from_str_with_schema_unseal::<App>(&forged, &schema, &[&id as &dyn Identity]).unwrap_err();
+    assert!(e.to_string().contains("clear value"), "{e}");
 }
