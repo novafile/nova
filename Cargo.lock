@@ -1528,6 +1528,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "novafile-wasm"
+version = "0.8.1"
+dependencies = [
+ "novafile-binary",
+ "novafile-json",
+ "novafile-patch",
+ "novafile-schema",
+ "novafile-text",
+ "novafile-value",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
