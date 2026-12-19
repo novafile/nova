@@ -11,8 +11,32 @@ pub struct LangVersion {
     pub minor: u32,
 }
 
-/// The NOVA language version this implementation supports (data, patch, query and schema syntax).
-pub const NOVA_VERSION: LangVersion = LangVersion { major: 0, minor: 1 };
+/// The NOVA language version this implementation supports (data, patch, query and schema
+/// syntax): 0.2, which adds `@sealed`, `@file`, `@env` and `@seal` (proposals 0012, 0013).
+pub const NOVA_VERSION: LangVersion = LangVersion { major: 0, minor: 2 };
+
+/// NOVA language versions this implementation reads. 0.1 is still accepted: 0.2 only adds
+/// syntax, which a document declaring 0.1 must not use.
+pub const NOVA_VERSIONS: [LangVersion; 2] = [LangVersion { major: 0, minor: 1 }, NOVA_VERSION];
+
+/// The first NOVA version with sealed values and references.
+pub const NOVA_SEALED: LangVersion = NOVA_VERSION;
+
+/// Parse a `@nova` version and check that this implementation reads it ([`NOVA_VERSIONS`]).
+///
+/// # Errors
+///
+/// Returns a message if `text` is not a valid version or not one of [`NOVA_VERSIONS`].
+pub fn check_nova_version(text: &str, what: &str) -> Result<LangVersion, String> {
+    let v = LangVersion::parse(text.trim())?;
+    if !NOVA_VERSIONS.iter().any(|s| s.supports(v)) {
+        return Err(format!(
+            "this {what} requires NOVA {v}, but this implementation supports NOVA 0.1 and {NOVA_VERSION}"
+        ));
+    }
+
+    Ok(v)
+}
 /// The template language version this implementation supports (spec §9): 0.2, with
 /// expressions, `@def` and the standard library.
 pub const TEMPLATE_VERSION: LangVersion = LangVersion { major: 0, minor: 2 };

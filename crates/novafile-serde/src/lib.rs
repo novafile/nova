@@ -243,6 +243,7 @@ pub fn to_vec<T: ?Sized + Serialize>(v: &T) -> Result<Vec<u8>, Error> {
         schema: None,
         value: to_value(v)?,
         meta: false,
+        seal: Vec::new(),
     };
 
     Ok(novafile_binary::encode_frame(&frame, novafile_binary::FrameOptions::default()))

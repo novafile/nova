@@ -1,7 +1,7 @@
 //! `@file` and `@env` references (proposal 0013): values a loader fetches from
 //! outside the document, such as secrets a container platform mounts or injects.
 
-use crate::{Error, Identity, input_value, stanzas, unseal, unwrap_key};
+use crate::{Error, Identity, input_value, stanzas, unseal_with, unwrap_key};
 use novafile_schema::Schema;
 use novafile_text::ast::Directive;
 use novafile_text::{Path, Segment};
@@ -39,14 +39,15 @@ impl Sources<'_> {
     ///
     /// # Errors
     ///
-    /// As [`unseal`] and [`resolve_references`].
+    /// As [`unseal_with`] and [`resolve_references`].
     pub fn open(&self, directives: &[Directive], v: Value, schema: &Schema) -> Result<Value, Error> {
         let st = stanzas(directives)?;
         // With @seal lines and nothing sealed, someone may have replaced every secret: unseal checks.
         let v = if st.is_empty() && !v.contains_sealed() {
             v
         } else {
-            unseal(&v, schema, &unwrap_key(&st, self.identities)?)?
+            // The identities also open write-only values (proposal 0012.4.4).
+            unseal_with(&v, schema, Some(&unwrap_key(&st, self.identities)?), self.identities)?
         };
 
         resolve_references(&v, Some(schema), &mut |r| self.fetch(r))

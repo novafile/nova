@@ -247,6 +247,8 @@ pub struct Parser<'a> {
     pub pos: usize,
     /// Whether template constructs (`$ref`, `...`, `${}`, `@if`, `@for`) are accepted; set by `@template`.
     pub template: bool,
+    /// The NOVA version a `@nova` directive declared; without one, the newest.
+    declared: Option<crate::version::LangVersion>,
     /// Current nesting depth, checked against [`MAX_DEPTH`].
     depth: usize,
     /// Recorded value spans, or `None` when span recording is off.
@@ -277,6 +279,7 @@ impl<'a> Parser<'a> {
             b: src.as_bytes(),
             pos: 0,
             template,
+            declared: None,
             depth: 0,
             spans: None,
             comments: Vec::new(),
@@ -1303,8 +1306,24 @@ impl<'a> Parser<'a> {
                 let arg = self.parse_quoted_literal()?;
                 self.skip_ws_multi();
                 self.expect(b')', "`)`")?;
+                if matches!(name.as_str(), "sealed" | "file" | "env") {
+                    self.require_sealed_version(&format!("@{name}")).map_err(|m| self.error_at(start, m))?;
+                }
+
                 typed_literal(&name, &arg).map(Node::Lit).map_err(|m| self.error_at(start, m))
             }
+        }
+    }
+
+    /// Fails if the document declared a NOVA version before sealed values and references.
+    fn require_sealed_version(&self, what: &str) -> Result<(), String> {
+        match self.declared {
+            Some(v) if v < crate::version::NOVA_SEALED => Err(format!(
+                "{what} needs NOVA {}; declare @nova {}",
+                crate::version::NOVA_SEALED,
+                crate::version::NOVA_SEALED
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -2381,7 +2400,7 @@ impl<'a> Parser<'a> {
                     }
 
                     let arg = self.rest_of_line_arg();
-                    crate::version::NOVA_VERSION.check(&arg, "NOVA").map_err(|m| self.error_at(dpos, m))?;
+                    self.declared = Some(crate::version::check_nova_version(&arg, "document").map_err(|m| self.error_at(dpos, m))?);
                     directives.push(Directive { name, arg, line });
                 }
                 "template" => {
@@ -2485,6 +2504,10 @@ impl<'a> Parser<'a> {
                 _ => {
                     if !allowed(&name) && !name.starts_with("x-") {
                         return Err(self.error_at(dpos, format!("unknown directive @{name}")));
+                    }
+
+                    if name == "seal" {
+                        self.require_sealed_version("@seal").map_err(|m| self.error_at(dpos, m))?;
                     }
 
                     let arg = self.rest_of_line_arg();

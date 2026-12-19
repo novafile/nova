@@ -40,8 +40,12 @@ services:
 ```
 
 - **Encryption.** A document has one random 256-bit data key. Each sealed value is its
-  canonical binary encoding (so the type survives) encrypted with XChaCha20-Poly1305
-  under that key, with a random nonce: equal secrets do not look equal.
+  canonical binary encoding (so the type survives), padded to a multiple of 32 bytes (so
+  short secrets do not show their length), encrypted with XChaCha20-Poly1305 under that
+  key, with a random nonce: equal secrets do not look equal. The payload starts with a
+  cipher suite byte and the data key's id (`k:…`), so a value sealed under another key
+  is named as such, and `nvf lint` sees a mix of keys without any key
+  (`sealed-key-mismatch`).
 - **Place binding.** The associated data is the schema name and the value's stable path
   (`services[id=bank].pin`). A ciphertext copied to another field, service or schema does
   not decrypt. Paths use the `@key` field, so reordering the list changes nothing.
@@ -130,6 +134,29 @@ environment: true, .. }` with `from_str_with_sources` in Rust, or `references` a
 `NOVA_SECRETS_DIR`. One trailing newline is dropped and the schema types the text, so
 `8080` becomes an int. To keep sealing in the pod instead, mount the age key and set
 `NOVA_IDENTITY` to its path, or mount a passphrase and set `NOVA_PASSPHRASE_FILE`.
+
+### Write-only values
+
+Someone who may replace a secret but not read the others (a CI job rotating a token, a
+teammate without the key) seals one value without the data key:
+
+```sh
+printf %s "$TOKEN" | nvf secret set app.nova 'services[id=stripe].api_token' --write-only --recipient age1…
+```
+
+The value is encrypted under a fresh key wrapped for the given recipients, the required
+recipients (`NOVA_RECIPIENTS`), and, after you confirm them on the terminal, the
+header's. `nvf secret set` does this by itself when none of your keys opens the
+document. Readers open it with their age identity; the next `nvf seal` by someone with
+the data key turns it into an ordinary sealed value (`nvf lint` hints at that:
+`sealed-write-only`). Write-only values are bigger (an age file per recipient) and do not
+prove who wrote them.
+
+### Other formats
+
+`nvf convert` to JSON or binary frames keeps sealed values sealed and the `@seal` lines:
+JSON gets a `"$seal"` member and `{"$sealed": "…"}` objects, frames a header field. Both
+convert back to NOVA text that unseals.
 
 ### Merges and CI
 

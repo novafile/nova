@@ -439,6 +439,97 @@ pub fn to_json_string(v: &Value, pretty: bool) -> (String, Vec<Warning>) {
     (out, w)
 }
 
+/// The warning for a sealed value written without the document's `@seal` lines.
+const SEALED_WITHOUT_KEY: &str = "sealed value written as {\"$sealed\": …}; JSON has no @seal lines, so it cannot be unsealed from this output";
+
+/// The JSON member of the root object that holds a sealed document's `@seal` lines.
+pub const SEAL_MEMBER: &str = "$seal";
+
+/// The JSON member of an object that stands for a sealed value.
+pub const SEALED_MEMBER: &str = "$sealed";
+
+/// Serialize a document whose `@seal` lines are `seal` (their arguments, the text after
+/// `@seal `) to JSON (proposal 0012.4.5): sealed values as `{"$sealed": …}` and, for a
+/// record root, the lines as a `"$seal"` array first in it, so that
+/// [`sealed_document_from_json`] gets the document back. Without `seal`, as
+/// [`to_json_string`].
+///
+/// # Panics
+///
+/// Never: it only inserts the keys of a record into a new record.
+#[must_use]
+pub fn sealed_document_to_json(v: &Value, seal: &[String], pretty: bool) -> (String, Vec<Warning>) {
+    let Value::Record(r) = v else {
+        return to_json_string(v, pretty);
+    };
+    if seal.is_empty() || r.get(SEAL_MEMBER).is_some() {
+        return to_json_string(v, pretty);
+    }
+
+    let mut root = Record::new();
+    root.insert(SEAL_MEMBER.to_owned(), Value::List(seal.iter().map(|s| Value::String(s.clone())).collect()))
+        .expect("a new record has no keys");
+    for (k, x) in r.iter() {
+        root.insert(k.clone(), x.clone()).expect("keys of a record are unique");
+    }
+
+    let (out, mut w) = to_json_string(&Value::Record(root), pretty);
+    w.retain(|w| w.message != SEALED_WITHOUT_KEY);
+    (out, w)
+}
+
+/// The NOVA document of a JSON value that [`sealed_document_to_json`] wrote: its value
+/// with `{"$sealed": …}` objects as sealed values, and its `@seal` lines. Only a root
+/// object with a `"$seal"` member marks such a document; any other value is returned as
+/// it is, with no lines, so JSON import stays lossless for every other document.
+///
+/// # Errors
+///
+/// A `"$seal"` member that is not an array of strings, or a `"$sealed"` object whose
+/// value is not base64.
+pub fn sealed_document_from_json(v: Value) -> Result<(Value, Vec<String>), String> {
+    let Value::Record(mut r) = v else { return Ok((v, Vec::new())) };
+    let Some(lines) = r.remove(SEAL_MEMBER) else {
+        return Ok((Value::Record(r), Vec::new()));
+    };
+
+    let Value::List(lines) = lines else {
+        return Err("\"$seal\" must be an array of @seal lines".into());
+    };
+    let seal = lines
+        .into_iter()
+        .map(|l| match l {
+            Value::String(s) => Ok(s),
+            _ => Err("\"$seal\" must be an array of strings".to_owned()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok((open_sealed(Value::Record(r))?, seal))
+}
+
+/// `v` with every `{"$sealed": "BASE64"}` object turned into a sealed value.
+fn open_sealed(v: Value) -> Result<Value, String> {
+    Ok(match v {
+        Value::Record(r) if r.len() == 1 && matches!(r.get(SEALED_MEMBER), Some(Value::String(_))) => {
+            let Some(Value::String(b)) = r.get(SEALED_MEMBER) else { unreachable!() };
+            Value::sealed(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b)
+                    .map_err(|e| format!("invalid base64 in \"$sealed\": {e}"))?,
+            )
+        }
+        Value::Record(r) => {
+            let mut out = Record::new();
+            for (k, x) in r.iter() {
+                out.insert(k.clone(), open_sealed(x.clone())?).expect("keys of a record are unique");
+            }
+            Value::Record(out)
+        }
+        Value::List(xs) => Value::List(xs.into_iter().map(open_sealed).collect::<Result<_, _>>()?),
+        other => other,
+    })
+}
+
 /// In pretty mode (`indent` is `Some`), start a new line indented by that many
 /// spaces; in compact mode, do nothing.
 fn nl(out: &mut String, indent: Option<usize>) {
@@ -565,7 +656,7 @@ fn write(value: &Value, out: &mut String, path: &mut String, warnings: &mut Vec<
         // Sealed values (proposal 0012) keep their ciphertext; the data key's `@seal`
         // lines are directives, which JSON does not carry.
         Value::Variant(..) if value.as_sealed().is_some() => {
-            warn("sealed value written as {\"$sealed\": …}; JSON has no @seal lines, so it cannot be unsealed from this output");
+            warn(SEALED_WITHOUT_KEY);
             let ct = base64::engine::general_purpose::STANDARD.encode(value.as_sealed().unwrap_or_default());
             let mut r = Record::new();
             r.insert("$sealed".to_owned(), Value::String(ct)).expect("a new record has no keys");
@@ -594,6 +685,24 @@ mod tests {
         let (json, warnings) = to_json_string(&Value::sealed(vec![1, 2, 3]), false);
         assert_eq!(json, r#"{"$sealed":"AQID"}"#);
         assert_eq!(warnings.len(), 1);
+    }
+
+    /// A sealed document round-trips with its `@seal` lines; other JSON is untouched.
+    #[test]
+    fn sealed_documents_round_trip() {
+        let mut r = Record::new();
+        r.insert("token".to_owned(), Value::sealed(vec![2, 9])).unwrap();
+        r.insert("list".to_owned(), Value::List(vec![Value::sealed(vec![1])])).unwrap();
+        let v = Value::Record(r);
+        let seal = vec!["age AAAA age1x".to_owned()];
+        let (json, w) = sealed_document_to_json(&v, &seal, false);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(json, r#"{"$seal":["age AAAA age1x"],"token":{"$sealed":"Agk="},"list":[{"$sealed":"AQ=="}]}"#);
+        assert_eq!(sealed_document_from_json(from_json_str(&json).unwrap()).unwrap(), (v, seal));
+
+        let plain = from_json_str(r#"{"a":{"$sealed":"AQ=="}}"#).unwrap();
+        assert_eq!(sealed_document_from_json(plain.clone()).unwrap(), (plain, Vec::new()));
+        assert!(sealed_document_from_json(from_json_str(r#"{"$seal":"x"}"#).unwrap()).is_err());
     }
 
     /// Redaction placeholders (proposal 0009) become `{"$redacted": …}`.

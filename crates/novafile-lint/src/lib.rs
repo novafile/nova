@@ -19,6 +19,8 @@
 //! | `partial-ids` | records where only some fields have `@id` (an enum where only some variants have `@id` is a schema error) | warning | — |
 //! | `classified-default` | a default on a field whose type is `@personal` or `@secret`: the value is in the schema | error | — |
 //! | `classified-in-clear` | a `@secret` value stored in clear in a document (needs its schema): anyone who reads the file sees it | warning | — |
+//! | `sealed-key-mismatch` | sealed values that name more than one data key, as after merging a branch that rotated the key: some no longer decrypt | warning | — |
+//! | `sealed-write-only` | write-only sealed values, which a holder of the key should seal again (`nvf seal`) | hint | — |
 //! | `classified-hint` | fields named `password`, `secret`, `token`, `api_key` or `private_key` without a class | warning | — |
 //! | `std-hint` | `string` fields named `uuid`, `…_uuid`, `email`, `url`, `uri` or `phone` whose type is not from `novafile.dev/std` (off by default) | hint | — |
 //! | `std-restated` | a local alias that is the same as a `novafile.dev/std` type | hint | — |
@@ -224,6 +226,7 @@ pub fn lint_document(src: &str, config: &Config) -> Result<Vec<Finding>, novafil
     }
 
     keys(&spans, &config, has_schema, &mut out);
+    sealed(src, &spans, &value, &config, &mut out);
     scalars(src, &spans, &value, &config, has_schema, &mut out);
     out.append(&mut catalog_hints);
     out.sort_by_key(|f| (f.start, f.rule));
@@ -275,6 +278,86 @@ pub fn lint_document_with_schema(src: &str, schema: &novafile_schema::Schema, co
 
     out.sort_by_key(|f| (f.start, f.rule));
     Ok(out)
+}
+
+/// `sealed-key-mismatch` and `sealed-write-only` (proposal 0012): what the sealed values
+/// say about their keys, readable without any key.
+fn sealed(src: &str, spans: &SpanMap, value: &Value, config: &Config, out: &mut Vec<Finding>) {
+    fn visit(v: &Value, at: &mut Vec<Segment>, out: &mut Vec<(Path, Vec<u8>)>) {
+        if let Some(p) = v.as_sealed() {
+            out.push((Path(at.clone()), p.to_vec()));
+            return;
+        }
+
+        let mut under = |seg: Segment, x: &Value, out: &mut Vec<(Path, Vec<u8>)>| {
+            at.push(seg);
+            visit(x, at, out);
+            at.pop();
+        };
+        match v {
+            Value::Record(r) => r.iter().for_each(|(k, x)| under(Segment::Field(k.clone()), x, out)),
+            Value::List(xs) | Value::Tuple(xs) | Value::Set(xs) => {
+                xs.iter()
+                    .enumerate()
+                    .for_each(|(i, x)| under(Segment::Index(i64::try_from(i).unwrap_or(i64::MAX)), x, out));
+            }
+            Value::Map(entries) => entries.iter().for_each(|(k, x)| under(Segment::Key(k.clone()), x, out)),
+            Value::Variant(tag, Some(x)) => under(Segment::Field(tag.clone()), x, out),
+            _ => {}
+        }
+    }
+
+    let mut found = Vec::new();
+    visit(value, &mut Vec::new(), &mut found);
+    let span = |p: &Path| spans.closest(p).map_or((0, 0), |s| (s.value_start(src).min(s.end), s.end));
+    if config.on("sealed-key-mismatch") {
+        let mut by_key: Vec<(String, Vec<&Path>)> = Vec::new();
+        for (p, payload) in &found {
+            if let Some(id) = novafile_seal::payload_key_id(payload) {
+                match by_key.iter_mut().find(|(k, _)| *k == id) {
+                    Some((_, ps)) => ps.push(p),
+                    None => by_key.push((id, vec![p])),
+                }
+            }
+        }
+
+        if by_key.len() > 1 {
+            by_key.sort_by_key(|(_, ps)| std::cmp::Reverse(ps.len()));
+            let ids: Vec<String> = by_key.iter().map(|(k, ps)| format!("{k} ({})", ps.len())).collect();
+            for (k, ps) in &by_key[1..] {
+                for p in ps {
+                    let (a, b) = span(p);
+                    out.push(Finding {
+                        rule: "sealed-key-mismatch",
+                        level: Level::Warning,
+                        message: format!(
+                            "{p} is sealed under {k}, but the document's values name {}: one key was replaced, probably in a merged branch; seal the value again from its clear value",
+                            ids.join(", ")
+                        ),
+                        start: a,
+                        end: b,
+                        fix: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if config.on("sealed-write-only") {
+        for (p, payload) in &found {
+            if novafile_seal::payload_suite(payload) == Some(novafile_seal::SUITE_WRITE_ONLY) {
+                let (a, b) = span(p);
+                out.push(Finding {
+                    rule: "sealed-write-only",
+                    level: Level::Hint,
+                    message: format!("{p} is sealed write-only; someone with the document's key should seal it again (`nvf seal`)"),
+                    start: a,
+                    end: b,
+                    fix: None,
+                });
+            }
+        }
+    }
 }
 
 /// Key rules: `key-collision` and `quoted-key` within each record, and `key-case`

@@ -587,7 +587,8 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
         } else {
             // A rotation trusts the key it re-encrypts from, and with --keep-recipients the labels.
             let old = data_key(&o.stanzas, file, agent, Use::Write)?;
-            novafile_seal::unseal_allowing_clear(&o.value, &o.schema, &old).map_err(|e| e.to_string())?
+            let age = identity(agent)?;
+            novafile_seal::unseal_allowing_clear_with(&o.value, &o.schema, Some(&old), &ids(age.as_ref())).map_err(|e| e.to_string())?
         };
 
         // A rotation keeps the age recipients and the passphrase the header names, unless
@@ -632,7 +633,7 @@ pub(crate) fn seal(file: &Path, given: &[String], flags: SealFlags, agent: bool)
         (v, stanzas, key)
     } else {
         let key = data_key(&o.stanzas, file, agent, Use::Write)?;
-        let v = novafile_seal::seal(&o.value, &o.schema, &key, personal).map_err(|e| e.to_string())?;
+        let v = sealed_replacing_write_only(&o, file, &key, personal, agent)?;
         let mut stanzas = o.stanzas.clone();
         let new_pass = passphrase && !stanzas.iter().any(|s| s.kind == novafile_seal::ARGON2ID_KIND);
         let labels: Vec<&str> = stanzas.iter().map(|s| s.label.as_str()).collect();
@@ -774,7 +775,8 @@ pub(crate) fn unseal(file: &Path, output: Option<&Path>, agent: bool) -> R<()> {
 
     let o = open(file)?;
     let key = data_key(&o.stanzas, file, agent, Use::Read)?;
-    let clear = novafile_seal::unseal(&o.value, &o.schema, &key).map_err(|e| format!("{}: {e}", file.display()))?;
+    let age = identity(agent)?;
+    let clear = novafile_seal::unseal_with(&o.value, &o.schema, Some(&key), &ids(age.as_ref())).map_err(|e| format!("{}: {e}", file.display()))?;
     let text = render(&o.src, &clear, &[], file)?;
     match output.filter(|o| *o != Path::new("-")) {
         // Readable by you only, and never over another file.
@@ -828,7 +830,7 @@ fn resealed(o: &Opened, clear: &Value, key: &DataKey) -> R<Value> {
 }
 
 /// `nvf secret set`: set one classified value from stdin, sealed, without a clear file.
-pub(crate) fn secret_set(file: &Path, path: &str, typed: bool, agent: bool) -> R<()> {
+pub(crate) fn secret_set(file: &Path, path: &str, typed: bool, write_only: bool, given: &[String], agent: bool) -> R<()> {
     let _lock = crate::lock(file)?;
     let o = open(file)?;
     let at = novafile_text::Path::parse(path)?;
@@ -842,16 +844,132 @@ pub(crate) fn secret_set(file: &Path, path: &str, typed: bool, agent: bool) -> R
         Value::String(input.to_owned())
     };
 
-    let (key, stanzas) = key_or_new(&o, file, agent)?;
     // Issue messages about classified values never show them.
-    let v = o.doc.set(&o.schema, &key, &at, new).map_err(|e| match e {
+    let shown = |e: novafile_seal::Error| match e {
         novafile_seal::Error::Invalid(i) => crate::issues(&i),
         e @ novafile_seal::Error::Unclassified(_) => format!("{e}; use nvf patch"),
         e => e.to_string(),
-    })?;
+    };
+    let keyed = if o.stanzas.is_empty() {
+        Some(key_or_new(&o, file, agent)?)
+    } else if write_only {
+        None
+    } else {
+        match key_or_new(&o, file, agent) {
+            Ok(k) => Some(k),
+            // Without a key that opens the document, a write-only value can still be written.
+            Err(e) => {
+                eprintln!("note: {}; writing a write-only value instead", e.0);
+                None
+            }
+        }
+    };
 
+    let Some((key, stanzas)) = keyed else {
+        let rs = write_only_recipients(&o, file, given)?;
+        let refs: Vec<&dyn Recipient> = rs.iter().map(|r| r as &dyn Recipient).collect();
+        let v = o.doc.set_write_only(&o.schema, &at, new, &refs).map_err(shown)?;
+        write_atomic(file, render(&o.src, &v, &o.stanzas, file)?.as_bytes())?;
+        eprintln!("{}: {path} is sealed write-only for:", file.display());
+        for r in &rs {
+            eprintln!("  {}", novafile_seal::short(&r.to_string()));
+        }
+
+        return Ok(());
+    };
+
+    let age = identity(agent)?;
+    let v = o.doc.set_with(&o.schema, &key, &ids(age.as_ref()), &at, new).map_err(shown)?;
     write_atomic(file, render(&o.src, &v, &stanzas, file)?.as_bytes())?;
     remember_after_write(file, &key, agent)
+}
+
+/// The identities that open write-only values: the user's age identity, if any.
+fn ids(age: Option<&AgeIdentity>) -> Vec<&dyn Identity> {
+    age.map(|i| i as &dyn Identity).into_iter().collect()
+}
+
+/// The recipients of a write-only value: `--recipient`, the required recipients, and the
+/// header's age recipients once the user confirms them on the terminal. Labels are not
+/// authenticated: whoever edited the file could have added their own (proposal 0012.4.4).
+fn write_only_recipients(o: &Opened, file: &Path, given: &[String]) -> R<Vec<AgeRecipient>> {
+    let mut out: Vec<AgeRecipient> = Vec::new();
+    for r in given {
+        out.push(r.parse::<AgeRecipient>().map_err(|e| e.to_string())?);
+    }
+
+    out.extend(required()?.0);
+    let known = |r: &AgeRecipient, out: &[AgeRecipient]| out.iter().any(|o| o.to_string() == r.to_string());
+    let mut header: Vec<AgeRecipient> = Vec::new();
+    for r in o
+        .stanzas
+        .iter()
+        .filter(|s| s.kind == novafile_seal::AGE_KIND)
+        .filter_map(|s| s.label.parse::<AgeRecipient>().ok())
+    {
+        if !known(&r, &out) && !known(&r, &header) {
+            header.push(r);
+        }
+    }
+
+    if !header.is_empty() && confirm_labels(file, &header) {
+        out.extend(header);
+    }
+
+    let mut unique: Vec<AgeRecipient> = Vec::new();
+    for r in out {
+        if !known(&r, &unique) {
+            unique.push(r);
+        }
+    }
+
+    let out = unique;
+
+    if out.is_empty() {
+        return Err(format!(
+            "{}: no recipient for a write-only value; pass --recipient age1…, or set {RECIPIENTS_ENV}, or confirm the header's recipients on a terminal",
+            file.display()
+        )
+        .into());
+    }
+
+    Ok(out)
+}
+
+/// Asks on the terminal, not stdin, whether to seal for the header's `recipients`.
+fn confirm_labels(file: &Path, recipients: &[AgeRecipient]) -> bool {
+    use std::io::{BufRead as _, Write as _};
+
+    // shortcut: /dev/tty only, so Windows never confirms; use CONIN$/CONOUT$ there if needed.
+    let Ok(mut tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+        return false;
+    };
+    let _ = writeln!(tty, "{} names these recipients in its @seal lines:", file.display());
+    for r in recipients {
+        let _ = writeln!(tty, "  {}", novafile_seal::short(&r.to_string()));
+    }
+
+    let _ = write!(tty, "Seal the value for them too? Anyone who edited the file could have added one. [y/N] ");
+    let mut answer = String::new();
+    let _ = std::io::BufReader::new(tty).read_line(&mut answer);
+    matches!(answer.trim(), "y" | "Y" | "yes" | "Yes")
+}
+
+/// `o` with its clear values sealed under `key`, and its write-only values replaced by
+/// keyed ones where the user's identity opens them (proposal 0012.4.2).
+fn sealed_replacing_write_only(o: &Opened, file: &Path, key: &DataKey, personal: bool, agent: bool) -> R<Value> {
+    let write_only = novafile_seal::payloads(&o.value)
+        .iter()
+        .any(|p| novafile_seal::payload_suite(p) == Some(novafile_seal::SUITE_WRITE_ONLY));
+    if write_only {
+        let age = identity(agent)?;
+        match novafile_seal::unseal_allowing_clear_with(&o.value, &o.schema, Some(key), &ids(age.as_ref())) {
+            Ok(clear) => return Ok(novafile_seal::reseal(&o.value, &clear, &o.schema, key, personal).map_err(|e| e.to_string())?),
+            Err(e) => eprintln!("note: {}: write-only values stay as they are: {e}", file.display()),
+        }
+    }
+
+    Ok(novafile_seal::seal(&o.value, &o.schema, key, personal).map_err(|e| e.to_string())?)
 }
 
 /// After writing `file` sealed under `key`: remember the key, which may be new.
@@ -873,7 +991,8 @@ pub(crate) fn edit(file: &Path, agent: bool) -> R<()> {
     let _lock = crate::lock(file)?;
     let o = open(file)?;
     let (key, stanzas) = key_or_new(&o, file, agent)?;
-    let clear = o.doc.clear(&o.schema, &key).map_err(|e| e.to_string())?;
+    let age = identity(agent)?;
+    let clear = o.doc.clear_with(&o.schema, &key, &ids(age.as_ref())).map_err(|e| e.to_string())?;
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     if inside_project(&dir, file) {
         return Err(format!(
@@ -958,7 +1077,8 @@ pub(crate) fn revealed(l: &Loaded, file: &Path, schema: Option<&Schema>, agent: 
         Ok(k) => k,
         Err(e) => return Ok(Err(e.0.to_string())),
     };
-    let value = novafile_seal::unseal(&l.value, s, &key).map_err(|e| format!("{}: {e}", file.display()))?;
+    let age = identity(agent)?;
+    let value = novafile_seal::unseal_with(&l.value, s, Some(&key), &ids(age.as_ref())).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(Ok(Loaded {
         directives: l.directives.iter().filter(|(n, _)| n != novafile_seal::SEAL_DIRECTIVE).cloned().collect(),
         value,

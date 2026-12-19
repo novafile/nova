@@ -317,7 +317,16 @@ fn render_preserving_follows_paths() {
 #[test]
 fn language_versions() {
     assert!(parse("@nova 0.1\na: 1\n").is_ok());
-    assert!(parse("@nova 0.2\na: 1\n").unwrap_err().to_string().contains("requires NOVA 0.2"));
+    assert!(parse("@nova 0.3\na: 1\n").unwrap_err().to_string().contains("requires NOVA 0.3"));
+    assert!(parse("@nova 0.2\na: @sealed(\"AQ==\")\n").is_ok());
+    assert!(parse("@nova 0.1\na: 1\n").is_ok());
+    for doc in [
+        "@nova 0.1\na: @sealed(\"AQ==\")\n",
+        "@nova 0.1\na: @env(\"X\")\n",
+        "@nova 0.1\n@seal age AA\na: 1\n",
+    ] {
+        assert!(parse(doc).unwrap_err().to_string().contains("needs NOVA 0.2; declare @nova 0.2"), "{doc}");
+    }
     assert!(parse("@schema x@1.0.0\n@nova 0.1\na: 1\n").unwrap_err().to_string().contains("first directive"));
     assert!(parse("@nova 1\na: 1\n").unwrap_err().to_string().contains("MAJOR.MINOR"));
     assert!(parse_document("@nova 0.1\n@template 0.1\na: 1\n").unwrap().is_template());

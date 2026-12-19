@@ -848,6 +848,62 @@ fn secret_set_never_writes_clear_values() {
     );
 }
 
+/// Without the key, `nvf secret set` writes a write-only value for the recipients it is
+/// given; the key holder reads it, and the next keyed write replaces it.
+#[test]
+fn write_only_secrets_need_no_key() {
+    let d = classified("secret-write-only");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let me = test_identity().parse::<age::x25519::Identity>().unwrap().to_public().to_string();
+    let o = nvf(
+        &d,
+        &["secret", "set", "doc.nova", "services[id=web].db_url", "--recipient", &me],
+        "https://write-only.example/\n",
+    );
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        stderr(&o).contains("write-only value instead") && stderr(&o).contains("sealed write-only for"),
+        "{o:?}"
+    );
+    let text = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    assert!(!text.contains("write-only.example"), "{text}");
+
+    let o = nvf_with_key(&d, &["get", "doc.nova", "services[id=web].db_url", "--reveal", "--bare", "-r"], "");
+    assert_eq!(stdout(&o).trim(), "https://write-only.example/", "{o:?}");
+
+    // Without any recipient it refuses, as there is no terminal to confirm the header's.
+    let o = nvf(&d, &["secret", "set", "doc.nova", "services[id=web].db_url", "--write-only"], "x\n");
+    assert!(!o.status.success() && stderr(&o).contains("no recipient for a write-only value"), "{o:?}");
+
+    let before = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    assert!(nvf_with_key(&d, &["seal", "doc.nova"], "").status.success());
+    let after = std::fs::read_to_string(d.join("doc.nova")).unwrap();
+    assert!(after.len() < before.len(), "the write-only value is replaced by a keyed one");
+    let o = nvf_with_key(&d, &["get", "doc.nova", "services[id=web].db_url", "--reveal", "--bare", "-r"], "");
+    assert_eq!(stdout(&o).trim(), "https://write-only.example/", "{o:?}");
+}
+
+/// A sealed document converted to JSON or a binary frame and back still unseals: both
+/// carry the `@seal` lines (proposal 0012.4.5).
+#[test]
+fn sealed_documents_survive_conversion() {
+    let d = classified("seal-convert");
+    assert!(nvf_with_key(&d, &["seal", "doc.nova", "--personal"], "").status.success());
+    for (to, ext) in [("json", "json"), ("binary", "novb")] {
+        let out = format!("doc.{ext}");
+        let o = nvf(&d, &["convert", "doc.nova", "--to", to, "-o", &out, "--strict"], "");
+        assert!(o.status.success(), "{to}: {o:?}");
+        let o = nvf(&d, &["convert", &out, "--to", "nova", "-o", "back.nova"], "");
+        assert!(o.status.success(), "{to}: {o:?}");
+        let back = std::fs::read_to_string(d.join("back.nova")).unwrap();
+        assert!(back.contains("@seal age "), "{to}: {back}");
+        // The schema line is NOVA text's; add it back to unseal.
+        std::fs::write(d.join("back.nova"), format!("@schema acme.test/ops@1.0.0\n{back}")).unwrap();
+        let o = nvf_with_key(&d, &["get", "back.nova", "services[id=api].pin", "--reveal", "--bare"], "");
+        assert_eq!(stdout(&o).trim(), "1234", "{to}: {o:?}");
+    }
+}
+
 /// A patch that writes a classified value into a sealed document stores it sealed.
 #[test]
 fn patches_to_sealed_documents_seal_new_values() {

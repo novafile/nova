@@ -259,7 +259,7 @@ pub fn parse_patch(src: &str) -> Result<Patch, PatchError> {
                         return Err(syn(&p, start, "@nova must be the first directive".into()));
                     }
 
-                    novafile_text::version::NOVA_VERSION.check(arg, "NOVA").map_err(|m| syn(&p, start, m))?;
+                    novafile_text::version::check_nova_version(arg, "patch").map_err(|m| syn(&p, start, m))?;
                 }
                 "base" => patch.base = Some(arg.to_owned()),
                 "schema" => patch.schema = Some(arg.to_owned()),

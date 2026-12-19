@@ -469,7 +469,7 @@ pub fn parse_schema_unlinked(src: &str) -> Result<Schema, SchemaError> {
                 return Err(err(i, "@nova must be the first directive".into()));
             }
 
-            novafile_text::version::NOVA_VERSION.check(rest, "NOVA").map_err(|m| err(i, m))?;
+            novafile_text::version::check_nova_version(rest, "schema").map_err(|m| err(i, m))?;
             i += 1;
         } else if let Some(rest) = raw.strip_prefix("@schema ") {
             let r = crate::SchemaRef::parse(rest.trim()).map_err(|m| err(i, m))?;

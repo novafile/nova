@@ -157,12 +157,12 @@ fn seal_and_unseal_with_age() {
 
     let found = age_unwrap(&sealed, &identity).unwrap();
     assert_eq!(found, key);
-    let clear = unseal_with_key(&sealed, SEALED_SCHEMA, &found).unwrap();
+    let clear = unseal_with_key(&sealed, SEALED_SCHEMA, &found, None).unwrap();
     // `render_preserving` sets the body off from the header with one blank line.
     assert_eq!(clear, "@schema demo.test/app@1.0.0\n# app\n\nname: demo\ntoken: hunter2\npin: 4711\n");
 
-    expect_err(unseal_with_key(&sealed, SEALED_SCHEMA, &generate_key()), ErrorKind::Sealed, "src");
-    expect_err(unseal_with_key(&sealed, SEALED_SCHEMA, &[1, 2]), ErrorKind::Argument, "key");
+    expect_err(unseal_with_key(&sealed, SEALED_SCHEMA, &generate_key(), None), ErrorKind::Sealed, "src");
+    expect_err(unseal_with_key(&sealed, SEALED_SCHEMA, &[1, 2], None), ErrorKind::Argument, "key");
     expect_err(age_unwrap(&sealed, "AGE-SECRET-KEY-1"), ErrorKind::Argument, "identity");
 }
 

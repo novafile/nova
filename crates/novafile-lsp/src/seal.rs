@@ -153,7 +153,7 @@ impl Server<'_> {
             }
             UNSEAL => {
                 let key = checked_key(&doc, &id, p.key_id.as_deref(), false)?;
-                let clear = doc.clear(&schema, &key).map_err(err)?;
+                let clear = doc.clear_with(&schema, &key, &ids).map_err(err)?;
                 Ok(json!({ "text": doc.render(None, &clear, &[]).map_err(err)?, "keyId": key.id() }))
             }
             RESEAL => {
@@ -169,14 +169,14 @@ impl Server<'_> {
                 let path = Path::parse(Params::field(p.path.as_ref(), "path")?)?;
                 let new = novafile_seal::input_value(&schema, &path, Params::field(p.value.as_ref(), "value")?);
                 let (key, stanzas) = write_key()?;
-                let sealed = doc.set(&schema, &key, &path, new).map_err(err)?;
+                let sealed = doc.set_with(&schema, &key, &ids, &path, new).map_err(err)?;
                 Ok(json!({ "text": doc.render(None, &sealed, &stanzas).map_err(err)?, "keyId": key.id() }))
             }
             REVEAL => {
                 let pos = p.position.ok_or("missing parameter `position`")?;
                 let path = sealed_path_at(&p.text, pos).ok_or("no sealed value here")?;
                 let key = checked_key(&doc, &id, p.key_id.as_deref(), false)?;
-                let clear = doc.clear(&schema, &key).map_err(err)?;
+                let clear = doc.clear_with(&schema, &key, &ids).map_err(err)?;
                 let value = path.get(&clear).map_err(|e| e.to_string())?;
                 Ok(json!({ "path": path.to_string(), "value": novafile_text::flow_string(value), "keyId": key.id() }))
             }

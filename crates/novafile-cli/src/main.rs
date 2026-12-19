@@ -495,6 +495,15 @@ enum SecretCmd {
         /// record) instead of storing a string. Text that reads as a string stays as given.
         #[arg(long)]
         typed: bool,
+        /// Seal the value without the document's key, for its age recipients only: for
+        /// writers that may replace a secret but not read the others. Also used when no key
+        /// of yours opens the document.
+        #[arg(long)]
+        write_only: bool,
+        /// age recipient (`age1…`) a write-only value is sealed for (repeatable), besides the
+        /// required recipients and, after you confirm them on the terminal, the header's.
+        #[arg(long)]
+        recipient: Vec<String>,
     },
     /// Trust the current data key of a sealed document, after a teammate rotated it.
     ///
@@ -635,7 +644,11 @@ fn decode(p: &Path, bytes: Vec<u8>, from: InputFormat, schema: Option<&Schema>, 
     let ctx = |e: String| format!("{}: {e}", p.display());
     let json = |v: Value, w: Vec<novafile_json::Warning>| -> R<Loaded> {
         lossy(&format!("NOVA ({})", p.display()), &w, strict)?;
-        Ok(compat_loaded(v, "json"))
+        // A sealed document exported as JSON keeps its @seal lines in `"$seal"` (proposal 0012).
+        let (v, seal) = novafile_json::sealed_document_from_json(v).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut l = compat_loaded(v, "json");
+        l.directives.extend(seal.into_iter().map(|s| (novafile_seal::SEAL_DIRECTIVE.to_owned(), s)));
+        Ok(l)
     };
     if p.extension().is_some_and(|e| e == "novs") && from == InputFormat::Auto {
         // Schema files load as their descriptor (spec §6.8), so every data tool works on them.
@@ -672,7 +685,8 @@ fn decode(p: &Path, bytes: Vec<u8>, from: InputFormat, schema: Option<&Schema>, 
             return Err(ctx("trailing bytes after the first frame".into()).into());
         }
 
-        let directives = f.schema.map(|s| vec![("schema".to_owned(), s)]).unwrap_or_default();
+        let mut directives = f.schema.map(|s| vec![("schema".to_owned(), s)]).unwrap_or_default();
+        directives.extend(f.seal.into_iter().map(|s| (novafile_seal::SEAL_DIRECTIVE.to_owned(), s)));
         return Ok(Loaded { directives, value: f.value });
     }
 
@@ -971,8 +985,13 @@ fn render_as(l: &Loaded, f: Format, strict: bool) -> R<Vec<u8>> {
 fn render_with(l: &Loaded, f: Format, strict: bool, schema: Option<&Schema>) -> R<Vec<u8>> {
     let directives: Vec<(&str, &str)> = l.directives.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let text = |p| document_to_text(&directives, &l.value, p).into_bytes();
-    // Only NOVA text carries the `@seal` lines that hold the data key (proposal 0012).
-    if !matches!(f, Format::Nova | Format::Compact | Format::Canonical) && l.value.contains_sealed() {
+    let seal: Vec<String> = l
+        .directives
+        .iter()
+        .filter(|(n, _)| n == novafile_seal::SEAL_DIRECTIVE)
+        .map(|(_, a)| a.clone())
+        .collect();
+    if !carries_seal(f, &l.value) && l.value.contains_sealed() {
         let what = "sealed values are written without their @seal lines, so the output cannot be unsealed";
         if strict {
             return Err(what.into());
@@ -996,7 +1015,7 @@ fn render_with(l: &Loaded, f: Format, strict: bool, schema: Option<&Schema>) -> 
         Format::Compact => text(Profile::Compact),
         Format::Canonical => text(Profile::Canonical),
         Format::Json | Format::JsonCompact => {
-            let (s, w) = novafile_json::to_json_string(&l.value, matches!(f, Format::Json));
+            let (s, w) = novafile_json::sealed_document_to_json(&l.value, &seal, matches!(f, Format::Json));
             lossy("JSON", &w, strict)?;
             (s + "\n").into_bytes()
         }
@@ -1059,6 +1078,7 @@ fn render_with(l: &Loaded, f: Format, strict: bool, schema: Option<&Schema>) -> 
                     schema,
                     value: l.value.clone(),
                     meta: false,
+                    seal: seal.clone(),
                 },
                 FrameOptions {
                     canonical,
@@ -1069,6 +1089,16 @@ fn render_with(l: &Loaded, f: Format, strict: bool, schema: Option<&Schema>) -> 
             )
         }
     })
+}
+
+/// Whether output in format `f` of a document whose value is `v` carries its `@seal` lines:
+/// NOVA text, frames, and JSON with an object root (proposal 0012.4.5).
+fn carries_seal(f: Format, v: &Value) -> bool {
+    match f {
+        Format::Nova | Format::Compact | Format::Canonical | Format::Binary | Format::BinaryCanonical => true,
+        Format::Json | Format::JsonCompact => matches!(v, Value::Record(_)),
+        _ => false,
+    }
 }
 
 /// Writes bytes to the given file, or to stdout.
@@ -1227,7 +1257,11 @@ impl View {
 /// the document is not valid against it, agent mode fails, so that a missing schema does not
 /// quietly send values to an agent; `--no-schema` continues there, and `--reveal` needs no schema.
 /// Outside agent mode this prints a warning and shows the values.
-fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, resolve: bool, agent: bool) -> R<View> {
+///
+/// With `keep_sealed`, sealed values stay sealed instead of becoming placeholders: for
+/// outputs that carry the `@seal` lines, such as `nvf convert` to JSON (proposal 0012.4.5).
+#[expect(clippy::too_many_arguments, clippy::fn_params_excessive_bools, reason = "the switches of the commands that print documents")]
+fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, resolve: bool, agent: bool, keep_sealed: bool) -> R<View> {
     // Revealing opens sealed values (proposal 0012), if there is a key for them. A
     // document with `@seal` lines counts even when no value is sealed: someone may have
     // replaced them all with clear ones, which unsealing refuses.
@@ -1247,13 +1281,13 @@ fn view(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_sc
         None
     };
 
-    let mut v = view_of(fetched.as_ref().unwrap_or(opened), file, schema, reveal, no_schema, agent)?;
+    let mut v = view_of(fetched.as_ref().unwrap_or(opened), file, schema, reveal, no_schema, agent, keep_sealed)?;
     v.no_key = no_key;
     Ok(v)
 }
 
 /// The view of `l`, whose sealed values are open if they could be.
-fn view_of(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, agent: bool) -> R<View> {
+fn view_of(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no_schema: bool, agent: bool, keep_sealed: bool) -> R<View> {
     if *reveal == Reveal::All {
         return Ok(View::plain(l));
     }
@@ -1294,7 +1328,7 @@ fn view_of(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no
     };
 
     // Source paths: the view keeps the stored form, so a patch based on it matches the file.
-    let marks: Vec<ClassMark> = match s.classify_source(&l.value) {
+    let mut marks: Vec<ClassMark> = match s.classify_source(&l.value) {
         Ok(c) => c,
         Err(i) => {
             return refuse(format!(
@@ -1305,6 +1339,10 @@ fn view_of(l: &Loaded, file: &Path, schema: Option<&Schema>, reveal: &Reveal, no
             ));
         }
     };
+
+    if keep_sealed {
+        marks.retain(|(p, _)| !p.get(&l.value).is_ok_and(|v| v.as_sealed().is_some()));
+    }
 
     if marks.is_empty() {
         return Ok(View::plain(l));
@@ -1650,7 +1688,7 @@ fn run(cli: Cli) -> R<ExitCode> {
                 _ => {
                     let reveal = reveal_mode(classified.reveal.as_deref())?;
                     let l = decode(&file, input.clone(), InputFormat::Auto, None, false)?;
-                    let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
+                    let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent, false)?;
                     v.check_unsealed(&v.value)?;
                     if v.hidden > 0 && refuses_placeholders(to) {
                         return Err(format!(
@@ -1686,7 +1724,9 @@ fn run(cli: Cli) -> R<ExitCode> {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let s = schema.as_deref().map(load_schema).transpose()?;
             let l = load_with(&file, from, s.as_ref(), strict)?;
-            let v = view(&l, &file, s.as_ref(), &reveal, classified.no_schema, classified.resolve, agent)?;
+            // Sealed values are already protected: an output that carries the @seal lines keeps them.
+            let keep_sealed = carries_seal(to, &l.value);
+            let v = view(&l, &file, s.as_ref(), &reveal, classified.no_schema, classified.resolve, agent, keep_sealed)?;
             v.check_unsealed(&v.value)?;
             let name = to.to_possible_value().map(|v| v.get_name().to_owned()).unwrap_or_default();
             if v.hidden > 0 && refuses_placeholders(to) {
@@ -1716,7 +1756,7 @@ fn run(cli: Cli) -> R<ExitCode> {
 
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let l = load(&file)?;
-            let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
+            let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent, false)?;
             let rev = revision(&l.value);
             if v.hidden > 0 && v.key.is_none() {
                 return Err("classified values are hidden and there is no redaction key for a stable token; set NOVA_REDACT_KEY, or pass --reveal".into());
@@ -1811,7 +1851,7 @@ fn run(cli: Cli) -> R<ExitCode> {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let l = load_as(&file, from)?;
             // The query runs on the redacted view, so a filter cannot test a hidden value.
-            let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
+            let v = view(&l, &file, None, &reveal, classified.no_schema, classified.resolve, agent, false)?;
             let mut r = novafile_patch::get(&v.value, &path)?;
             v.check_unsealed(&r.value)?;
             // The revision is always that of the stored document, never of the view.
@@ -2019,8 +2059,15 @@ fn run(cli: Cli) -> R<ExitCode> {
         Cmd::Unseal { file, output } => seal::unseal(&file, output.as_deref(), agent)?,
         Cmd::Edit { file } => seal::edit(&file, agent)?,
         Cmd::Secret {
-            cmd: SecretCmd::Set { file, path, typed },
-        } => seal::secret_set(&file, &path, typed, agent)?,
+            cmd:
+                SecretCmd::Set {
+                    file,
+                    path,
+                    typed,
+                    write_only,
+                    recipient,
+                },
+        } => seal::secret_set(&file, &path, typed, write_only, &recipient, agent)?,
         Cmd::Secret {
             cmd: SecretCmd::Trust { file },
         } => seal::trust(&file, agent)?,
@@ -2032,8 +2079,8 @@ fn run(cli: Cli) -> R<ExitCode> {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let (la, lb) = (load(&a)?, load(&b)?);
             let (va, vb) = (
-                view(&la, &a, None, &reveal, classified.no_schema, classified.resolve, agent)?,
-                view(&lb, &b, None, &reveal, classified.no_schema, classified.resolve, agent)?,
+                view(&la, &a, None, &reveal, classified.no_schema, classified.resolve, agent, false)?,
+                view(&lb, &b, None, &reveal, classified.no_schema, classified.resolve, agent, false)?,
             );
             va.check_unsealed(&va.value)?;
             vb.check_unsealed(&vb.value)?;
@@ -2137,7 +2184,7 @@ fn run(cli: Cli) -> R<ExitCode> {
         Cmd::Stats { file, classified } => {
             let reveal = reveal_mode(classified.reveal.as_deref())?;
             let stored = load(&file)?;
-            let l = view(&stored, &file, None, &reveal, classified.no_schema, classified.resolve, agent)?;
+            let l = view(&stored, &file, None, &reveal, classified.no_schema, classified.resolve, agent, false)?;
             l.check_unsealed(&l.value)?;
             let c = HeuristicCounter;
             println!("{:<18} {:>9} {:>9}", "representation", "bytes", "~tokens");

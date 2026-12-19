@@ -54,15 +54,27 @@ pub const SEAL_DIRECTIVE: &str = "seal";
 
 /// The cipher suite of sealed values: the first byte of every payload (proposal
 /// 0012.4.2). Suite 1 is XChaCha20-Poly1305 with a 24-byte random nonce over the
-/// canonical binary encoding, with the associated data of [`aad`]. Readers reject
-/// suites they do not know, by number, so a new suite can be added without guessing.
+/// canonical binary encoding, with the associated data of [`aad`]. It is read, not
+/// written. Readers reject suites they do not know, by number, so a new suite can be
+/// added without guessing.
 pub const SUITE_XCHACHA20_POLY1305: u8 = 1;
+
+/// Suite 2, written by default: as suite 1, with the data key's id before the nonce
+/// and the plaintext padded to a multiple of 32 bytes.
+pub const SUITE_KEYED_PADDED: u8 = 2;
+
+/// Suite 3, written without the data key: the padded plaintext under a random value
+/// key, wrapped as one age file per recipient (proposal 0012.4.4).
+pub const SUITE_WRITE_ONLY: u8 = 3;
+
+/// Length of a data key id in a suite 2 payload.
+const KEY_ID_LEN: usize = 12;
+
+/// Suites 2 and 3 pad plaintexts to a multiple of this many bytes.
+const PAD: usize = 32;
 
 /// Length of an XChaCha20-Poly1305 nonce.
 pub(crate) const NONCE_LEN: usize = 24;
-
-/// Prefix of the associated data, which separates it from other uses of the key.
-const AAD_PREFIX: &[u8] = b"nova-sealed/1\0";
 
 /// An error while sealing, unsealing or handling keys.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +106,18 @@ pub enum Error {
     /// An `@file` or `@env` reference (proposal 0013) could not be fetched or typed;
     /// the message names the reference, never its content.
     Reference(String),
+    /// A suite 2 value at `path` names another data key than the one given: sealed
+    /// under a key that a rotation replaced. Both key ids.
+    OtherKey {
+        /// The stable path of the value.
+        path: String,
+        /// The id of the key the value was sealed under.
+        found: String,
+        /// The id of the key given.
+        expected: String,
+    },
+    /// A write-only value (suite 3) at this path, and no age identity that opens it.
+    WriteOnly(String),
 }
 
 impl fmt::Display for Error {
@@ -127,6 +151,14 @@ impl fmt::Display for Error {
             ),
             Error::NoPlace(p) => write!(f, "{p} reaches no place for a value"),
             Error::Reference(m) => f.write_str(m),
+            Error::OtherKey { path, found, expected } => write!(
+                f,
+                "sealed value at {path} was sealed under another data key ({found}; this document's is {expected}): a branch merged after a rotation, or a value copied from another document; seal it again from its clear value"
+            ),
+            Error::WriteOnly(p) => write!(
+                f,
+                "sealed value at {p} was written for the age recipients only; open the document with an age identity, or seal it again with one"
+            ),
         }
     }
 }
@@ -180,15 +212,16 @@ impl DataKey {
     /// nothing about the key.
     #[must_use]
     pub fn id(&self) -> String {
-        use base64::Engine as _;
-        use sha2::Digest as _;
-        let digest = sha2::Sha256::new().chain_update(b"nova-data-key-id/1\0").chain_update(self.0).finalize();
-        format!("k:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..12]))
+        key_id_text(&self.id_bytes())
     }
 
-    /// The cipher under this key.
-    fn cipher(&self) -> XChaCha20Poly1305 {
-        XChaCha20Poly1305::new(&self.0.into())
+    /// The id's 12 bytes, as suite 2 payloads carry them.
+    fn id_bytes(&self) -> [u8; KEY_ID_LEN] {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::new().chain_update(b"nova-data-key-id/1\0").chain_update(self.0).finalize();
+        let mut id = [0; KEY_ID_LEN];
+        id.copy_from_slice(&digest[..KEY_ID_LEN]);
+        id
     }
 }
 
@@ -410,6 +443,11 @@ fn marks(v: &Value, schema: &Schema) -> Result<Vec<(Path, Path, Class)>, Error> 
 /// `personal`, outermost only, since a container is sealed whole. A place of a class
 /// that is not sealed is no container: a `@secret` field of a `@personal` record is
 /// sealed on its own when personal values are not.
+pub(crate) fn sealing_places(v: &Value, schema: &Schema, personal: bool) -> Result<Vec<(Path, Path)>, Error> {
+    places(v, schema, personal)
+}
+
+/// The outermost places sealing seals, with their stable paths.
 fn places(v: &Value, schema: &Schema, personal: bool) -> Result<Vec<(Path, Path)>, Error> {
     let marks: Vec<(Path, Path, Class)> = marks(v, schema)?.into_iter().filter(|(_, _, c)| personal || *c == Class::Secret).collect();
     let inner = |p: &Path| marks.iter().any(|(q, _, _)| q.0.len() < p.0.len() && p.0.starts_with(&q.0));
@@ -438,37 +476,143 @@ pub fn clear_places(v: &Value, schema: &Schema, personal: bool) -> Result<Vec<Pa
         .collect())
 }
 
-/// The associated data of the value at stable path `at` under `schema`.
-fn aad(schema: &Schema, at: &Path) -> Vec<u8> {
-    let mut a = AAD_PREFIX.to_vec();
+/// A key id as text: `k:` and its bytes in unpadded base64url.
+fn key_id_text(id: &[u8]) -> String {
+    format!("k:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id))
+}
+
+/// The cipher suite of a sealed payload, if it has one.
+#[must_use]
+pub fn payload_suite(payload: &[u8]) -> Option<u8> {
+    payload.first().copied()
+}
+
+/// The sealed payloads in `v`, in document order, sealed ones inside them not included.
+#[must_use]
+pub fn payloads(v: &Value) -> Vec<&[u8]> {
+    fn visit<'a>(v: &'a Value, out: &mut Vec<&'a [u8]>) {
+        if let Some(p) = v.as_sealed() {
+            out.push(p);
+            return;
+        }
+
+        match v {
+            Value::Record(r) => r.iter().for_each(|(_, x)| visit(x, out)),
+            Value::List(xs) | Value::Tuple(xs) | Value::Set(xs) => xs.iter().for_each(|x| visit(x, out)),
+            Value::Map(entries) => entries.iter().for_each(|(k, x)| {
+                visit(k, out);
+                visit(x, out);
+            }),
+            Value::Variant(_, Some(p)) => visit(p, out),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    visit(v, &mut out);
+    out
+}
+
+/// The id of the data key a suite 2 payload was sealed under (`k:…`), readable without
+/// the key: lint finds documents whose values name more than one key.
+#[must_use]
+pub fn payload_key_id(payload: &[u8]) -> Option<String> {
+    match payload {
+        [SUITE_KEYED_PADDED, rest @ ..] => rest.get(..KEY_ID_LEN).map(key_id_text),
+        _ => None,
+    }
+}
+
+/// `plain` padded to a multiple of [`PAD`] bytes: `%x80`, then zeros (ISO/IEC 7816-4).
+fn pad(mut plain: Vec<u8>) -> Vec<u8> {
+    plain.push(0x80);
+    plain.resize(plain.len().div_ceil(PAD) * PAD, 0);
+    plain
+}
+
+/// `padded` without its padding.
+fn unpad(padded: &[u8]) -> Result<&[u8], Error> {
+    let zeros = padded.iter().rev().take_while(|b| **b == 0).count();
+    match padded.len().checked_sub(zeros + 1) {
+        Some(end) if zeros < PAD && padded[end] == 0x80 => Ok(&padded[..end]),
+        _ => Err(Error::Format("sealed value has malformed padding".into())),
+    }
+}
+
+/// XChaCha20-Poly1305 under `key`: `nonce ‖ ciphertext`.
+fn encrypt(key: &[u8; 32], plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
+    let nonce = XNonce::generate();
+    let ct = XChaCha20Poly1305::new(key.into())
+        .encrypt(&nonce, Payload { msg: plain, aad })
+        .map_err(|_| Error::Format("encryption failed".into()))?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// The plaintext of `nonce ‖ ciphertext` under `key`, or `None` if it does not decrypt.
+fn decrypt(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let Some((nonce, ct)) = data.split_first_chunk::<NONCE_LEN>() else {
+        return Err(Error::Format("sealed payload is too short".into()));
+    };
+
+    Ok(XChaCha20Poly1305::new(key.into()).decrypt(&XNonce::from(*nonce), Payload { msg: ct, aad }).ok())
+}
+
+/// The associated data of the value at stable path `at` under `schema`, for `suite`.
+fn aad(suite: u8, schema: &Schema, at: &Path) -> Vec<u8> {
+    let mut a = format!("nova-sealed/{suite}\0").into_bytes();
     a.extend_from_slice(schema.name.as_deref().unwrap_or_default().as_bytes());
     a.push(0);
     a.extend_from_slice(at.to_string().as_bytes());
     a
 }
 
-/// `value` sealed under `key` for the place `at`.
+/// `value` sealed under `key` for the place `at`, in suite 2.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Format`] if encryption fails.
 pub fn seal_value(value: &Value, schema: &Schema, at: &Path, key: &DataKey) -> Result<Value, Error> {
-    let nonce = XNonce::generate();
-    let plain = novafile_value::canonical_bytes(value);
-    let ct = key
-        .cipher()
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: &plain,
-                aad: &aad(schema, at),
-            },
-        )
-        .map_err(|_| Error::Format("encryption failed".into()))?;
-    let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
-    out.push(SUITE_XCHACHA20_POLY1305);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
+    let body = encrypt(&key.0, &pad(novafile_value::canonical_bytes(value)), &aad(SUITE_KEYED_PADDED, schema, at))?;
+    let mut out = Vec::with_capacity(1 + KEY_ID_LEN + body.len());
+    out.push(SUITE_KEYED_PADDED);
+    out.extend_from_slice(&key.id_bytes());
+    out.extend_from_slice(&body);
+    Ok(Value::sealed(out))
+}
+
+/// `value` sealed for the place `at` without the data key (suite 3): under a random
+/// value key, wrapped for each of `recipients`, which must wrap as age files.
+///
+/// # Errors
+///
+/// Returns [`Error::Provider`] if there is no recipient, more than 255, or one that is
+/// not an age recipient.
+pub fn seal_value_write_only(value: &Value, schema: &Schema, at: &Path, recipients: &[&dyn Recipient]) -> Result<Value, Error> {
+    let count = u8::try_from(recipients.len())
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Error::Provider("a write-only value needs 1 to 255 age recipients".into()))?;
+    let value_key = DataKey::generate();
+    let mut out = vec![SUITE_WRITE_ONLY, count];
+    for r in recipients {
+        let st = r.wrap(&value_key)?;
+        if st.kind != "age" {
+            return Err(Error::Provider(format!("write-only values are sealed for age recipients, not {}", st.kind)));
+        }
+
+        let len = u32::try_from(st.body.len()).map_err(|_| Error::Provider("age file too large".into()))?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&st.body);
+    }
+
+    out.extend(encrypt(
+        &value_key.0,
+        &pad(novafile_value::canonical_bytes(value)),
+        &aad(SUITE_WRITE_ONLY, schema, at),
+    )?);
     Ok(Value::sealed(out))
 }
 
@@ -476,30 +620,97 @@ pub fn seal_value(value: &Value, schema: &Schema, at: &Path, key: &DataKey) -> R
 ///
 /// # Errors
 ///
-/// Returns [`Error::Decrypt`] if it does not decrypt under `key` for this place,
-/// and [`Error::Format`] if the payload is malformed.
+/// As [`open_value`], with no identities.
 pub fn unseal_value(payload: &[u8], schema: &Schema, at: &Path, key: &DataKey) -> Result<Value, Error> {
-    let rest = match payload {
-        [SUITE_XCHACHA20_POLY1305, rest @ ..] => rest,
-        [suite, ..] => return Err(Error::Format(format!("unknown cipher suite {suite} of a sealed value"))),
-        [] => return Err(Error::Format("empty sealed value".into())),
+    open_value(payload, schema, at, Some(key), &[])
+}
+
+/// The clear value of the sealed `payload` at stable path `at`: suites 1 and 2 with the
+/// data `key`, suite 3 with one of `identities`.
+///
+/// # Errors
+///
+/// Returns [`Error::Decrypt`] if it does not decrypt for this place,
+/// [`Error::OtherKey`] if it names another data key, [`Error::WriteOnly`] for a suite 3
+/// value no identity opens, [`Error::NoKey`] without a data key for suites 1 and 2, and
+/// [`Error::Format`] if the payload is malformed.
+pub fn open_value(payload: &[u8], schema: &Schema, at: &Path, key: Option<&DataKey>, identities: &[&dyn Identity]) -> Result<Value, Error> {
+    let fail = || Error::Decrypt(at.to_string());
+    let (suite, rest) = payload.split_first().ok_or_else(|| Error::Format("empty sealed value".into()))?;
+    let plain = match *suite {
+        SUITE_XCHACHA20_POLY1305 => {
+            let key = key.ok_or(Error::NoKey)?;
+            decrypt(&key.0, rest, &aad(*suite, schema, at))?.ok_or_else(fail)?
+        }
+        SUITE_KEYED_PADDED => {
+            let key = key.ok_or(Error::NoKey)?;
+            let (id, body) = rest
+                .split_first_chunk::<KEY_ID_LEN>()
+                .ok_or_else(|| Error::Format("sealed payload is too short".into()))?;
+            if *id != key.id_bytes() {
+                return Err(Error::OtherKey {
+                    path: at.to_string(),
+                    found: key_id_text(id),
+                    expected: key.id(),
+                });
+            }
+
+            let padded = decrypt(&key.0, body, &aad(*suite, schema, at))?.ok_or_else(fail)?;
+            unpad(&padded)?.to_vec()
+        }
+        SUITE_WRITE_ONLY => {
+            let value_key = write_only_key(rest, at, identities)?;
+            let body = &rest[write_only_header_len(rest)?..];
+            let padded = decrypt(&value_key.0, body, &aad(*suite, schema, at))?.ok_or_else(fail)?;
+            unpad(&padded)?.to_vec()
+        }
+        s => return Err(Error::Format(format!("unknown cipher suite {s} of a sealed value"))),
     };
 
-    let Some((nonce, ct)) = rest.split_first_chunk::<NONCE_LEN>() else {
-        return Err(Error::Format("sealed payload is too short".into()));
-    };
-
-    let plain = key
-        .cipher()
-        .decrypt(
-            &XNonce::from(*nonce),
-            Payload {
-                msg: ct,
-                aad: &aad(schema, at),
-            },
-        )
-        .map_err(|_| Error::Decrypt(at.to_string()))?;
     novafile_value::decode(&plain).map_err(|e| Error::Format(format!("sealed value does not decode: {e}")))
+}
+
+/// The age files of a suite 3 payload (after the suite byte).
+fn write_only_files(rest: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    let short = || Error::Format("sealed payload is too short".into());
+    let (count, mut at) = rest.split_first().ok_or_else(short)?;
+    let mut files = Vec::with_capacity(usize::from(*count));
+    for _ in 0..*count {
+        let (len, tail) = at.split_first_chunk::<4>().ok_or_else(short)?;
+        let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| short())?;
+        if tail.len() < len {
+            return Err(short());
+        }
+
+        files.push(&tail[..len]);
+        at = &tail[len..];
+    }
+
+    Ok(files)
+}
+
+/// Length of the count and the age files at the start of a suite 3 payload.
+fn write_only_header_len(rest: &[u8]) -> Result<usize, Error> {
+    Ok(1 + write_only_files(rest)?.iter().map(|f| 4 + f.len()).sum::<usize>())
+}
+
+/// The value key of a suite 3 payload, from the first age file one of `identities` opens.
+fn write_only_key(rest: &[u8], at: &Path, identities: &[&dyn Identity]) -> Result<DataKey, Error> {
+    for file in write_only_files(rest)? {
+        let st = Stanza {
+            kind: "age".into(),
+            body: file.to_vec(),
+            ..Stanza::default()
+        };
+        for i in identities {
+            // Another recipient's file is no error: the next one may be ours.
+            if let Ok(Some(k)) = i.unwrap(&st) {
+                return Ok(k);
+            }
+        }
+    }
+
+    Err(Error::WriteOnly(at.to_string()))
 }
 
 /// `v` with every classified value sealed under `key`: every `@secret` value, and
@@ -535,7 +746,10 @@ pub fn seal(v: &Value, schema: &Schema, key: &DataKey, personal: bool) -> Result
 pub fn reseal(previous: &Value, clear: &Value, schema: &Schema, key: &DataKey, personal: bool) -> Result<Value, Error> {
     let mut old: Vec<(Path, &[u8])> = Vec::new();
     for (path, stable, _) in marks(previous, schema)? {
-        if let Some(ct) = path.get(previous).ok().and_then(Value::as_sealed) {
+        // A write-only value is never kept: a writer with the data key replaces it.
+        if let Some(ct) = path.get(previous).ok().and_then(Value::as_sealed)
+            && payload_suite(ct) != Some(SUITE_WRITE_ONLY)
+        {
             old.push((stable, ct));
         }
     }
@@ -589,13 +803,23 @@ pub fn seals_personal(v: &Value, schema: &Schema) -> Result<bool, Error> {
 /// value sealing would seal is in clear, which in a sealed document means someone
 /// without the key may have written it.
 pub fn unseal(v: &Value, schema: &Schema, key: &DataKey) -> Result<Value, Error> {
+    unseal_with(v, schema, Some(key), &[])
+}
+
+/// As [`unseal`], opening write-only values (suite 3) with `identities`; without a data
+/// key, only those.
+///
+/// # Errors
+///
+/// As [`unseal`], and as [`open_value`].
+pub fn unseal_with(v: &Value, schema: &Schema, key: Option<&DataKey>, identities: &[&dyn Identity]) -> Result<Value, Error> {
     let personal = seals_personal(v, schema)?;
     let clear = clear_places(v, schema, personal)?;
     if !clear.is_empty() {
         return Err(Error::Clear(clear.iter().map(ToString::to_string).collect()));
     }
 
-    unseal_allowing_clear(v, schema, key)
+    unseal_allowing_clear_with(v, schema, key, identities)
 }
 
 /// As [`unseal`], but clear values where sealing would seal them pass: for tools that
@@ -605,6 +829,15 @@ pub fn unseal(v: &Value, schema: &Schema, key: &DataKey) -> Result<Value, Error>
 ///
 /// As [`unseal`], without [`Error::Clear`].
 pub fn unseal_allowing_clear(v: &Value, schema: &Schema, key: &DataKey) -> Result<Value, Error> {
+    unseal_allowing_clear_with(v, schema, Some(key), &[])
+}
+
+/// As [`unseal_allowing_clear`], opening write-only values with `identities`.
+///
+/// # Errors
+///
+/// As [`unseal_with`], without [`Error::Clear`].
+pub fn unseal_allowing_clear_with(v: &Value, schema: &Schema, key: Option<&DataKey>, identities: &[&dyn Identity]) -> Result<Value, Error> {
     let mut out = v.clone();
     let mut opened: Vec<Path> = Vec::new();
     // Each round opens the sealed values that classification reaches; one sealed inside
@@ -615,7 +848,7 @@ pub fn unseal_allowing_clear(v: &Value, schema: &Schema, key: &DataKey) -> Resul
             if let Ok(slot) = novafile_patch::get_mut(&mut out, &path)
                 && let Some(payload) = slot.as_sealed()
             {
-                *slot = unseal_value(payload, schema, &stable, key)?;
+                *slot = open_value(payload, schema, &stable, key, identities)?;
                 opened.push(path);
             }
         }
@@ -667,6 +900,13 @@ pub fn with_seal_lines(src: &str, stanzas: &[Stanza]) -> String {
         head[at - 1].push('\n');
     }
 
+    // Sealed values are NOVA 0.2: a document declaring 0.1 now declares 0.2.
+    if !stanzas.is_empty()
+        && let Some(l) = head.iter_mut().find(|l| l.trim_end() == "@nova 0.1")
+    {
+        *l = l.replacen("0.1", "0.2", 1);
+    }
+
     let seals = stanzas.iter().map(|s| format!("@seal {}\n", s.to_arg()));
     head.splice(at..at, seals);
     head.concat() + &lines[header..].concat()
@@ -691,5 +931,7 @@ mod tests {
         assert_eq!(with_seal_lines("x: 1\n", &[]), "x: 1\n");
         assert_eq!(with_seal_lines("x: 1\n", std::slice::from_ref(&st)), "@seal age AQID age1x\nx: 1\n");
         assert!(!is_directive_line("@set[1]") && is_directive_line("@schema x"));
+        let upgraded = with_seal_lines("@nova 0.1\n@schema a.b/c@1.0.0\nx: 1\n", std::slice::from_ref(&st));
+        assert!(upgraded.starts_with("@nova 0.2\n@schema a.b/c@1.0.0\n@seal age AQID age1x\n"), "{upgraded}");
     }
 }

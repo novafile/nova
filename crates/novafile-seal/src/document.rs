@@ -85,7 +85,16 @@ impl Document {
     ///
     /// As [`crate::unseal_allowing_clear`].
     pub fn clear(&self, schema: &Schema, key: &DataKey) -> Result<Value, Error> {
-        crate::unseal_allowing_clear(&self.value, schema, key)
+        self.clear_with(schema, key, &[])
+    }
+
+    /// As [`Document::clear`], opening write-only values with `identities`.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::unseal_allowing_clear_with`].
+    pub fn clear_with(&self, schema: &Schema, key: &DataKey, identities: &[&dyn Identity]) -> Result<Value, Error> {
+        crate::unseal_allowing_clear_with(&self.value, schema, Some(key), identities)
     }
 
     /// `clear` sealed again: unchanged values keep their ciphertexts, new and changed
@@ -108,19 +117,18 @@ impl Document {
     /// As [`Document::reseal`], [`Error::NoPlace`] if `path` does not reach a place for
     /// a value, and [`Error::Unclassified`] if the value would not be sealed.
     pub fn set(&self, schema: &Schema, key: &DataKey, path: &Path, new: Value) -> Result<Value, Error> {
-        let clear = self.clear(schema, key)?;
-        let set = novafile_patch::Patch {
-            ops: vec![novafile_patch::Op {
-                path: path.clone(),
-                kind: novafile_patch::OpKind::Set(new),
-                line: 0,
-            }],
-            ..novafile_patch::Patch::default()
-        };
-        // The patch error would quote the operation, and with it the secret.
-        let clear = novafile_patch::apply_unchecked(&clear, &set)
-            .map_err(|_| Error::NoPlace(path.to_string()))?
-            .value;
+        self.set_with(schema, key, &[], path, new)
+    }
+
+    /// As [`Document::set`], opening write-only values with `identities` first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Document::set`], and [`Error::WriteOnly`] for a write-only value none of
+    /// `identities` opens.
+    pub fn set_with(&self, schema: &Schema, key: &DataKey, identities: &[&dyn Identity], path: &Path, new: Value) -> Result<Value, Error> {
+        let clear = crate::unseal_allowing_clear_with(&self.value, schema, Some(key), identities)?;
+        let clear = set_at(&clear, path, new)?;
         let sealed = self.reseal(schema, &clear, key)?;
         // Sealed, or inside a sealed value, where the path no longer reaches.
         if path.get(&sealed).is_ok_and(|v| v.as_sealed().is_none()) {
@@ -128,6 +136,31 @@ impl Document {
         }
 
         Ok(sealed)
+    }
+
+    /// The stored value with `new` at `path`, sealed for `recipients` without the data
+    /// key (suite 3, proposal 0012.4.4): for writers that may replace a secret but not
+    /// read the others. Only `new` is checked against its type; the rest stays sealed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPlace`] if `path` reaches no place for a value (inside a sealed
+    /// value, for one), [`Error::Unclassified`] if the document would not seal a value
+    /// there, [`Error::Invalid`] if `new` does not fit, and the errors of
+    /// [`crate::seal_value_write_only`].
+    pub fn set_write_only(&self, schema: &Schema, path: &Path, new: Value, recipients: &[&dyn Recipient]) -> Result<Value, Error> {
+        let placed = set_at(&self.value, path, new)?;
+        // Validation checks the clear value at its place; sealed values elsewhere pass.
+        schema.validate(&placed).map_err(Error::Invalid)?;
+        let personal = crate::seals_personal(&self.value, schema)?;
+        let place = crate::sealing_places(&placed, schema, personal)?
+            .into_iter()
+            // The same place, however the path names it (`[1]` or `[id=web]`).
+            .find(|(p, _)| matches!((p.get(&placed), path.get(&placed)), (Ok(a), Ok(b)) if std::ptr::eq(a, b)))
+            .ok_or_else(|| Error::Unclassified(path.to_string()))?;
+        let new = place.0.get(&placed).map_err(|e| Error::Format(e.to_string()))?;
+        let sealed = crate::seal_value_write_only(new, schema, &place.1, recipients)?;
+        set_at(&placed, path, sealed)
     }
 
     /// The source text with `value` and `stanzas` as its `@seal` lines (none removes
@@ -140,6 +173,20 @@ impl Document {
         let header = crate::with_seal_lines(layout.unwrap_or(&self.src), stanzas);
         novafile_text::render_preserving(&header, value, novafile_text::Profile::Human).map_err(|e| Error::Format(e.to_string()))
     }
+}
+
+/// `v` with `new` at `path`, as a patch `=` operation sets it.
+fn set_at(v: &Value, path: &Path, new: Value) -> Result<Value, Error> {
+    let set = novafile_patch::Patch {
+        ops: vec![novafile_patch::Op {
+            path: path.clone(),
+            kind: novafile_patch::OpKind::Set(new),
+            line: 0,
+        }],
+        ..novafile_patch::Patch::default()
+    };
+    // The patch error would quote the operation, and with it the secret.
+    Ok(novafile_patch::apply_unchecked(v, &set).map_err(|_| Error::NoPlace(path.to_string()))?.value)
 }
 
 /// The value that the text `raw` stands for at `path`: the text itself where the schema
