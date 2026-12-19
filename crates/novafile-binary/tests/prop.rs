@@ -12,7 +12,12 @@ use strategy::value;
 
 /// Any frame: an optional schema reference, a value and the meta flag.
 fn frame() -> impl Strategy<Value = Frame> {
-    (prop::option::of("[a-z]{1,8}@[0-9]\\.[0-9]\\.[0-9]"), value(), any::<bool>()).prop_map(|(schema, value, meta)| Frame { schema, value, meta })
+    (prop::option::of("[a-z]{1,8}@[0-9]\\.[0-9]\\.[0-9]"), value(), any::<bool>()).prop_map(|(schema, value, meta)| Frame {
+        schema,
+        value,
+        meta,
+        seal: Vec::new(),
+    })
 }
 
 /// Any encoder switches.

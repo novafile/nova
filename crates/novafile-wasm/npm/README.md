@@ -54,7 +54,7 @@ JavaScript objects, so no value loses precision. `profile` is `"human"` (the def
 | `ageWrap(key, recipient)` | A `SealStanza` with `key` wrapped for an age recipient (`age1…`) |
 | `ageUnwrap(src, identity)` | The data key of a sealed document, unwrapped with an age identity file's text |
 | `sealWithKey(src, schema, key, stanzas?, personal?)` | The document with every `@secret` value sealed, and the given `@seal` lines |
-| `unsealWithKey(src, schema, key)` | The document with its sealed values in clear, without `@seal` lines |
+| `unsealWithKey(src, schema, key, identity?)` | The document with its sealed values in clear, without `@seal` lines; the age `identity` opens write-only values |
 | `references(src)` | The `@env` and `@file` references of a document, as `env:NAME` and `file:PATH` |
 | `resolveReferences(src, schema, fetched)` | The document with each reference replaced by its text in `fetched` (keys as `references` gives them), typed by the schema |
 

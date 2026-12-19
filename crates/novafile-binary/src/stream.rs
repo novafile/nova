@@ -145,6 +145,7 @@ pub fn write_stream(records: &[Value], header: &Header, positional: Option<&dyn 
         schema: None,
         value,
         meta: true,
+        seal: Vec::new(),
     };
     if let (Mode::Positional, Some(p)) = (&header.mode, positional) {
         check_fingerprint(header.schema.as_deref(), p)?;
@@ -162,6 +163,7 @@ pub fn write_stream(records: &[Value], header: &Header, positional: Option<&dyn 
                 schema: None,
                 value: Value::List(items),
                 meta: false,
+                seal: Vec::new(),
             },
             opts,
         ));
@@ -445,6 +447,7 @@ mod tests {
                 schema: None,
                 value: Value::Variant("dict".into(), None),
                 meta: true,
+                seal: Vec::new(),
             },
             FrameOptions::default(),
         ));
@@ -488,6 +491,7 @@ mod tests {
                 schema: None,
                 value: Value::Variant("header".into(), Some(Box::new(parse_flow("{nova: \"9.9\"}").unwrap()))),
                 meta: true,
+                seal: Vec::new(),
             },
             FrameOptions::default(),
         );

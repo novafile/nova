@@ -2012,6 +2012,7 @@ name = "novafile-conformance"
 version = "0.8.4"
 dependencies = [
  "novafile-binary",
+ "novafile-json",
  "novafile-patch",
  "novafile-schema",
  "novafile-seal",
@@ -2077,9 +2078,11 @@ dependencies = [
 name = "novafile-lint"
 version = "0.8.4"
 dependencies = [
+ "base64",
  "novafile-formats",
  "novafile-json",
  "novafile-schema",
+ "novafile-seal",
  "novafile-template",
  "novafile-text",
  "novafile-value",

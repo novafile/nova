@@ -215,6 +215,7 @@ pub fn encode(src: &str, canonical: bool) -> R<Vec<u8>> {
         schema: doc.directive("schema").map(str::to_owned),
         value: doc.value().map_err(|e| Error::parse("src", &e))?,
         meta: false,
+        seal: Vec::new(),
     };
     let opts = FrameOptions {
         canonical,

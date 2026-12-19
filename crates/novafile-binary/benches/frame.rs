@@ -30,6 +30,7 @@ fn frame(c: &mut Criterion) {
         schema: Some("services@1.0.0".into()),
         value: document(1000),
         meta: false,
+        seal: Vec::new(),
     };
 
     let bytes = encode_frame(&f, FrameOptions::default());

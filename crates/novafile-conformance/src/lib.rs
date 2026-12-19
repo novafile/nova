@@ -339,7 +339,8 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
     }
 
     // sealed values (proposal 0012), apart from the normative categories until it is merged:
-    // the literal, its placement, and unsealing with the data key in `key.hex`.
+    // the literal, its placement, and unsealing with the data key in `key.hex` and, for
+    // write-only values, the age identity in `identity.txt`.
     texts(&root.join("sealed/text"), &mut out);
     let sealed_schema = root.join("sealed/schema");
     if sealed_schema.is_dir() {
@@ -356,7 +357,11 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
             .map(|i| u8::from_str_radix(&key_hex.trim()[i..i + 2], 16).unwrap())
             .collect();
         let key = novafile_seal::DataKey::from_bytes(&key_bytes).unwrap();
-        let e = match novafile_seal::unseal(&doc, &schema, &key) {
+        let identity = std::fs::read_to_string(d.join("identity.txt"))
+            .ok()
+            .map(|t| novafile_seal::AgeIdentity::parse(t.trim()).unwrap());
+        let identities: Vec<&dyn novafile_seal::Identity> = identity.iter().map(|i| i as &dyn novafile_seal::Identity).collect();
+        let e = match novafile_seal::unseal_with(&doc, &schema, Some(&key), &identities) {
             Ok(v) => value_expect(&v),
             Err(e) => {
                 let kind = match &e {
@@ -364,11 +369,24 @@ pub fn expectations(root: &Path) -> Vec<(PathBuf, J)> {
                     novafile_seal::Error::Invalid(_) => "invalid",
                     novafile_seal::Error::Unplaced(_) => "unplaced",
                     novafile_seal::Error::Clear(_) => "clear",
+                    novafile_seal::Error::OtherKey { .. } => "other-key",
+                    novafile_seal::Error::WriteOnly(_) => "write-only",
                     _ => "format",
                 };
 
                 json!({"error": kind, "message": e.to_string()})
             }
+        };
+
+        out.push((d.join("expect.json"), e));
+    }
+
+    // JSON import of a sealed document (proposal 0012.4.5): its `@seal` lines and value.
+    for d in dirs(&root.join("sealed/json")) {
+        let v = novafile_json::from_json_str(&read(&d.join("doc.json"))).unwrap();
+        let e = match novafile_json::sealed_document_from_json(v) {
+            Ok((v, seal)) => json!({"seal": seal, "value": value_expect(&v)}),
+            Err(m) => json!({"error": "format", "message": m}),
         };
 
         out.push((d.join("expect.json"), e));

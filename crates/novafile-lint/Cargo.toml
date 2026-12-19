@@ -19,6 +19,10 @@ novafile-schema.workspace = true
 novafile-template.workspace = true
 novafile-json.workspace = true
 novafile-formats.workspace = true
+novafile-seal.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+base64.workspace = true

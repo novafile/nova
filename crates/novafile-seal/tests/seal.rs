@@ -113,12 +113,59 @@ fn keyed_reorder_still_unseals() {
     assert_eq!(at(&back, "services[1].pin"), &Value::Int(4711));
 }
 
-/// The wrong key does not decrypt.
+/// Another key is named by its id before anything is decrypted.
 #[test]
 fn wrong_key_fails() {
     let s = schema();
-    let sealed = seal(&novafile_text::parse(DOC).unwrap(), &s, &DataKey::generate(), false).unwrap();
-    assert!(matches!(unseal(&sealed, &s, &DataKey::generate()), Err(Error::Decrypt(_))));
+    let key = DataKey::generate();
+    let sealed = seal(&novafile_text::parse(DOC).unwrap(), &s, &key, false).unwrap();
+    let other = DataKey::generate();
+    match unseal(&sealed, &s, &other) {
+        Err(Error::OtherKey { found, expected, .. }) => assert_eq!((found, expected), (key.id(), other.id())),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// Suite 2 payloads carry the key id and pad to 32 bytes, so short values look alike.
+#[test]
+fn payloads_name_their_key_and_hide_short_lengths() {
+    let s = schema();
+    let key = DataKey::generate();
+    let a = novafile_seal::seal_value(&Value::Int(1), &s, &Path::parse("x").unwrap(), &key).unwrap();
+    let b = novafile_seal::seal_value(&Value::String("twenty characters!!!".into()), &s, &Path::parse("x").unwrap(), &key).unwrap();
+    let (a, b) = (a.as_sealed().unwrap(), b.as_sealed().unwrap());
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), 1 + 12 + 24 + 32 + 16);
+    assert_eq!(novafile_seal::payload_key_id(a), Some(key.id()));
+    assert_eq!(novafile_seal::payload_suite(a), Some(2));
+}
+
+/// Without the data key, a value can be sealed for the age recipients; an identity
+/// opens it, the data key alone does not, and the next keyed write replaces it.
+#[test]
+fn write_only_values_open_with_an_identity_and_are_resealed() {
+    let s = schema();
+    let key = DataKey::generate();
+    let (id_text, recipient) = AgeIdentity::generate();
+    let id = AgeIdentity::parse(&id_text).unwrap();
+    let x25519: AgeRecipient = "age1jysc4hy9723wlcccnq4ytk4snh98kd6jcytf6cag29magmuj2q8sk3qrys".parse().unwrap();
+    let clear = novafile_text::parse(DOC).unwrap();
+    let sealed = seal(&clear, &s, &key, false).unwrap();
+    let path = Path::parse("services[0].pin").unwrap();
+    let stable = Path::parse("services[id=api].pin").unwrap();
+    let wo = novafile_seal::seal_value_write_only(&Value::Int(99), &s, &stable, &[&recipient, &x25519]).unwrap();
+    assert_eq!(novafile_seal::payload_suite(wo.as_sealed().unwrap()), Some(3));
+    let mut doc = sealed.clone();
+    *novafile_patch::get_mut(&mut doc, &path).unwrap() = wo;
+
+    assert!(matches!(unseal(&doc, &s, &key), Err(Error::WriteOnly(p)) if p == "services[id=api].pin"));
+    let open = novafile_seal::unseal_with(&doc, &s, Some(&key), &[&id]).unwrap();
+    assert_eq!(at(&open, "services[0].pin"), &Value::Int(99));
+
+    let resealed = novafile_seal::reseal(&doc, &open, &s, &key, false).unwrap();
+    let pin = path.get(&resealed).unwrap().as_sealed().unwrap();
+    assert_eq!(novafile_seal::payload_suite(pin), Some(2));
+    assert_eq!(unseal(&resealed, &s, &key).unwrap(), open);
 }
 
 /// A sealed value where the schema has no class is invalid, so it cannot be used to

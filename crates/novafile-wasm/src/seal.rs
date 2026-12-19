@@ -11,8 +11,8 @@ use crate::{ErrorKind, R, profile_of};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use novafile_schema::Schema;
 #[cfg(feature = "age")]
-use novafile_seal::{AgeIdentity, AgeRecipient, Identity, Recipient};
-use novafile_seal::{DataKey, Stanza};
+use novafile_seal::{AgeIdentity, AgeRecipient, Recipient};
+use novafile_seal::{DataKey, Identity, Stanza};
 use novafile_text::Document;
 use novafile_value::Value;
 use wasm_bindgen::prelude::*;
@@ -20,6 +20,21 @@ use wasm_bindgen::prelude::*;
 /// The 32 bytes of `key` as a data key.
 fn key_of(key: &[u8]) -> R<DataKey> {
     DataKey::from_bytes(key).map_err(|e| Error::new(ErrorKind::Argument, "key", e.to_string()))
+}
+
+/// The age identity in the identity file text `text`, if given, as a list of identities.
+fn identities_of(text: Option<&str>) -> R<Vec<Box<dyn Identity>>> {
+    let Some(text) = text else { return Ok(Vec::new()) };
+    #[cfg(feature = "age")]
+    {
+        let id = AgeIdentity::parse(text).map_err(|e| Error::new(ErrorKind::Argument, "identity", e.to_string()))?;
+        Ok(vec![Box::new(id)])
+    }
+    #[cfg(not(feature = "age"))]
+    {
+        let _ = text;
+        Err(Error::new(ErrorKind::Argument, "identity", "this build has no age support"))
+    }
 }
 
 /// The document `src` and the parsed `schema`, checked to be the schema the document names.
@@ -148,15 +163,20 @@ pub fn age_unwrap(src: &str, identity: &str) -> R<Vec<u8>> {
 
 /// Returns the sealed document `src` with its values in clear and without `@seal`
 /// lines, comments and layout kept. The clear values are checked against `schema`.
+/// Write-only values (proposal 0012.4.4) open with the age `identity`, if given.
 ///
 /// # Errors
 ///
 /// Returns an error if `src` or `schema` does not parse, `key` is not the document's
-/// data key, a sealed value was changed or moved, or the clear document does not conform.
+/// data key, a sealed value was changed or moved, a write-only value has no identity
+/// that opens it, or the clear document does not conform.
 #[wasm_bindgen(js_name = unsealWithKey)]
-pub fn unseal_with_key(src: &str, schema: &str, key: &[u8]) -> R<String> {
+#[expect(clippy::needless_pass_by_value, reason = "wasm-bindgen passes an optional JavaScript string by value")]
+pub fn unseal_with_key(src: &str, schema: &str, key: &[u8], identity: Option<String>) -> R<String> {
     let (_, schema, value) = open(src, schema)?;
-    let clear = novafile_seal::unseal(&value, &schema, &key_of(key)?).map_err(|e| Error::seal("src", e))?;
+    let owned = identities_of(identity.as_deref())?;
+    let ids: Vec<&dyn Identity> = owned.iter().map(AsRef::as_ref).collect();
+    let clear = novafile_seal::unseal_with(&value, &schema, Some(&key_of(key)?), &ids).map_err(|e| Error::seal("src", e))?;
     let header = novafile_seal::with_seal_lines(src, &[]);
     novafile_text::render_preserving(&header, &clear, novafile_text::Profile::Human).map_err(|e| Error::parse("src", &e))
 }

@@ -202,3 +202,37 @@ fn quoted_variant_names_are_exempt_from_variant_case() {
     assert!(!rules("enum Op = and | \"at start\" | \"=\"\n").contains(&"variant-case"));
     assert!(rules("enum Op = and | AtStart\n").contains(&"variant-case"));
 }
+
+/// Values sealed under two data keys are flagged by the fewer, and write-only values get a
+/// hint; neither needs a key.
+#[test]
+fn sealed_values_show_their_keys() {
+    use base64::Engine as _;
+    let schema =
+        novafile_schema::parse_schema("@schema a.b/c@1.0.0\n@root R\nrecord R:\n  a: string @secret\n  b: string @secret\n  c: string @secret\n").unwrap();
+    let (k1, k2) = (novafile_seal::DataKey::generate(), novafile_seal::DataKey::generate());
+    let lit = |key: &novafile_seal::DataKey, at: &str| {
+        let v = novafile_seal::seal_value(
+            &novafile_value::Value::String("x".into()),
+            &schema,
+            &novafile_text::Path::parse(at).unwrap(),
+            key,
+        )
+        .unwrap();
+        format!("@sealed(\"{}\")", base64::engine::general_purpose::STANDARD.encode(v.as_sealed().unwrap()))
+    };
+    let src = format!("a: {}\nb: {}\nc: {}\n", lit(&k1, "a"), lit(&k1, "b"), lit(&k2, "c"));
+    let f = lint_document(&src, &Config::default()).unwrap();
+    let mismatch: Vec<_> = f.iter().filter(|f| f.rule == "sealed-key-mismatch").collect();
+    assert_eq!(mismatch.len(), 1, "{f:?}");
+    assert!(
+        mismatch[0].message.starts_with(&format!("c is sealed under {}", k2.id())),
+        "{}",
+        mismatch[0].message
+    );
+    assert_eq!(mismatch[0].level, Level::Warning);
+
+    let wo = format!("@sealed(\"{}\")", base64::engine::general_purpose::STANDARD.encode([3u8, 0]));
+    let f = lint_document(&format!("a: {wo}\n"), &Config::default()).unwrap();
+    assert!(f.iter().any(|f| f.rule == "sealed-write-only" && f.level == Level::Hint), "{f:?}");
+}

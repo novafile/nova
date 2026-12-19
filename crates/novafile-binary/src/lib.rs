@@ -36,8 +36,10 @@ pub mod flags {
     pub const TABLES: u8 = 0b0001_0000;
     /// The payload is a stream-control value (`!header{…}`, `!end{…}`, …), not data.
     pub const META: u8 = 0b0010_0000;
+    /// The document's `@seal` lines follow the schema reference (proposal 0012.4.5).
+    pub const SEAL: u8 = 0b0100_0000;
     /// All flags defined by this version; a frame setting any other bit is rejected.
-    pub const KNOWN: u8 = 0b0011_1111;
+    pub const KNOWN: u8 = 0b0111_1111;
 }
 
 /// One frame: an optional schema reference and a value.
@@ -49,6 +51,9 @@ pub struct Frame {
     pub value: Value,
     /// The value is stream control (a META frame), not part of the data a stream denotes.
     pub meta: bool,
+    /// The arguments of the document's `@seal` lines (the text after `@seal `), which hold
+    /// the data key of its sealed values (proposal 0012); empty for most frames.
+    pub seal: Vec<String>,
 }
 
 /// Encoder switches for [`encode_frame`]. The default dedupes strings, writes
@@ -318,6 +323,10 @@ pub fn encode_frame(frame: &Frame, opts: FrameOptions) -> Vec<u8> {
         f |= flags::META;
     }
 
+    if !frame.seal.is_empty() {
+        f |= flags::SEAL;
+    }
+
     if opts.canonical {
         f |= flags::CANONICAL;
     } else {
@@ -341,6 +350,14 @@ pub fn encode_frame(frame: &Frame, opts: FrameOptions) -> Vec<u8> {
     if let Some(s) = &frame.schema {
         put_varint(&mut out, s.len() as u64);
         out.extend_from_slice(s.as_bytes());
+    }
+
+    if !frame.seal.is_empty() {
+        put_varint(&mut out, frame.seal.len() as u64);
+        for line in &frame.seal {
+            put_varint(&mut out, line.len() as u64);
+            out.extend_from_slice(line.as_bytes());
+        }
     }
 
     put_varint(&mut out, payload.len() as u64);
@@ -396,6 +413,17 @@ fn decode_frame_with(buf: &[u8], crc: impl FnOnce(std::ops::Range<usize>) -> u32
         None
     };
 
+    let mut seal = Vec::new();
+    if f & flags::SEAL != 0 {
+        let count = get_varint(buf, &mut pos)?;
+        for _ in 0..count {
+            let n = usize::try_from(get_varint(buf, &mut pos)?).map_err(|_| FrameError::Truncated)?;
+            let s = buf.get(pos..pos.checked_add(n).ok_or(FrameError::Truncated)?).ok_or(FrameError::Truncated)?;
+            pos += n;
+            seal.push(String::from_utf8(s.to_vec()).map_err(|_| FrameError::Malformed("@seal line is not UTF-8".into()))?);
+        }
+    }
+
     let len = usize::try_from(get_varint(buf, &mut pos)?).map_err(|_| FrameError::Truncated)?;
     if len > MAX_PAYLOAD {
         return Err(FrameError::Malformed(format!("payload length {len} exceeds {MAX_PAYLOAD}")));
@@ -425,6 +453,7 @@ fn decode_frame_with(buf: &[u8], crc: impl FnOnce(std::ops::Range<usize>) -> u32
             schema,
             value,
             meta: f & flags::META != 0,
+            seal,
         },
         pos,
     ))
@@ -526,6 +555,7 @@ mod tests {
             schema: None,
             value: Value::Variant("end".into(), None),
             meta: true,
+            seal: Vec::new(),
         };
         let bytes = encode_frame(&f, FrameOptions::default());
         assert_ne!(bytes[5] & flags::META, 0);
@@ -550,6 +580,7 @@ mod tests {
             schema: Some("infrastructure@1.0.0".into()),
             value: val(3),
             meta: false,
+            seal: Vec::new(),
         };
 
         for opts in [
@@ -595,6 +626,7 @@ mod tests {
                     schema: None,
                     value: val(i),
                     meta: false,
+                    seal: Vec::new(),
                 },
                 FrameOptions::default(),
             ));
@@ -605,6 +637,7 @@ mod tests {
                 schema: None,
                 value: val(0),
                 meta: false,
+                seal: Vec::new(),
             },
             FrameOptions::default(),
         )
